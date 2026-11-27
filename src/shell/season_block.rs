@@ -159,11 +159,18 @@ pub(super) fn block<V: 'static>(
         .child(label)
         .children(buttons);
     let grid = folding_episodes(host, &row, counts, episodes, cx);
+    // Always there, so the release list grows in and shrinks away.
+    let panel = host.motion.resizing(
+        format!("release-panel-{show}-{number}"),
+        div()
+            .children(panel.map(|panel| div().pt_2().child(panel)))
+            .into_any_element(),
+    );
     let block = div()
         .flex()
         .flex_col()
         .child(row_line)
-        .children(panel.map(|panel| div().pt_2().child(panel)))
+        .child(panel)
         .children(grid);
     if have {
         block.into_any_element()

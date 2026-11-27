@@ -11,15 +11,19 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Entity, SharedString};
 
 use super::episode_list::EpisodeLine;
+use super::preferences::Preferences;
 use crate::arr::connections::{Connections, Id};
 use crate::arr::{self, Client, Kind, SeasonSummary};
+use crate::library::Db;
 
 mod drawing;
+mod release_order;
 mod releases;
 mod status;
 
 pub(super) use drawing::Drawing;
-use releases::ReleasePanel;
+pub(super) use release_order::ReleaseChoices;
+use releases::{Rearranged, ReleasePanel};
 use status::Request;
 
 /// How often an open show page asks again while something downloads.
@@ -100,6 +104,10 @@ struct State {
     requests: HashMap<SeasonKey, Request>,
     /// Open release lists.
     panels: HashMap<SeasonKey, ReleasePanel>,
+    /// How release lists are arranged.
+    release_choices: ReleaseChoices,
+    /// The last time they were arranged anew, and how they were before.
+    rearranged: Option<Rearranged>,
 }
 
 impl State {
@@ -125,6 +133,8 @@ impl State {
 /// What Sonarr says about shows, and what was asked of it here.
 pub(super) struct Shows {
     connections: Entity<Connections>,
+    /// Where the release lists' arrangement is saved.
+    db: Rc<Db>,
     /// Shared with the page being drawn; copied only if changed meanwhile.
     state: Rc<State>,
     /// The shows being asked about.
@@ -132,16 +142,30 @@ pub(super) struct Shows {
     /// The show whose page is open, while no video plays: it's asked
     /// about again as long as something downloads.
     open: Option<String>,
+    /// Counts release lists opened and rearranged, to key their fades.
+    changes: u64,
 }
 
 impl Shows {
-    pub(super) fn new(connections: Entity<Connections>) -> Self {
+    pub(super) fn new(connections: Entity<Connections>, db: Rc<Db>) -> Self {
+        let state = State {
+            release_choices: Preferences::of(&db).release_choices(),
+            ..State::default()
+        };
         Self {
             connections,
-            state: Rc::default(),
+            db,
+            state: Rc::new(state),
             asking: HashSet::new(),
             open: None,
+            changes: 0,
         }
+    }
+
+    /// A new number for something opened or changed, to key its fade.
+    fn next_change(&mut self) -> u64 {
+        self.changes += 1;
+        self.changes
     }
 
     fn state_mut(&mut self) -> &mut State {

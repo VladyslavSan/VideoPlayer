@@ -11,7 +11,8 @@ use std::mem;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, IntoElement, ParentElement, SharedString, Styled, div, px,
+    Animation, AnimationExt, AnyElement, Div, IntoElement, ParentElement, SharedString, Styled,
+    canvas, div, px,
 };
 
 use super::Motion;
@@ -109,6 +110,21 @@ fn text_key(text: &SharedString) -> u64 {
     hasher.finish()
 }
 
+/// How far a fade started at `since` has come, eased: 1 once done.
+fn faded_in(since: Instant) -> f32 {
+    motion::ease_in_out((since.elapsed().as_secs_f32() / fade()).min(1.0))
+}
+
+/// Draws nothing, but asks for frames while a fade from `since` runs.
+fn frames_while_fading(since: Instant) -> impl IntoElement {
+    let keep_going = move |_, _, window: &mut gpui::Window, _: &mut gpui::App| {
+        if since.elapsed() < APPEAR.time() {
+            window.request_animation_frame();
+        }
+    };
+    canvas(|_, _, _| {}, keep_going).absolute().size_0()
+}
+
 fn appear() -> Animation {
     Animation::new(APPEAR.time()).with_easing(motion::ease_in_out)
 }
@@ -154,6 +170,55 @@ impl Motion {
                     ),
             )
             .into_any_element()
+    }
+
+    /// `now` in place of `before`, which fades out under it as `now` fades
+    /// in from `since`. Adds no ids, so animations inside carry on.
+    pub(in crate::shell) fn replacing<B, N>(
+        &self,
+        before: Option<B>,
+        since: Instant,
+        now: N,
+    ) -> AnyElement
+    where
+        B: IntoElement + Styled + 'static,
+        N: IntoElement + Styled + 'static,
+    {
+        let fading = self.animates() && since.elapsed() < APPEAR.time();
+        let Some(before) = before.filter(|_| fading) else {
+            return now.into_any_element();
+        };
+        let shown = faded_in(since);
+        // What was there goes first, so what's there now is on top.
+        div()
+            .relative()
+            .child(
+                before
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .opacity(1.0 - shown),
+            )
+            .child(now.opacity(shown))
+            .child(frames_while_fading(since))
+            .into_any_element()
+    }
+
+    /// `content` fading out since `closing`, if it's closing. Adds no ids,
+    /// so animations inside carry on.
+    pub(in crate::shell) fn fading_out(
+        &self,
+        closing: Option<Instant>,
+        content: Div,
+    ) -> AnyElement {
+        match closing.filter(|_| self.animates()) {
+            Some(since) => content
+                .opacity(1.0 - faded_in(since))
+                .child(frames_while_fading(since))
+                .into_any_element(),
+            None => content.into_any_element(),
+        }
     }
 
     /// `content`, fading in if it arrived after the page opened. `id` names

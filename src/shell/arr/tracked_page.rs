@@ -245,7 +245,7 @@ impl Pages {
                     show: &show,
                     number,
                     episodes: Episodes::Lines(sonarr.episodes(&show, number)),
-                    sonarr: Some(sonarr.season_say(&show, season, cx)),
+                    sonarr: Some(sonarr.season_say(&show, season, &self.motion, cx)),
                 };
                 Some(season_block::block(&self.season_host(), season, cx))
             })

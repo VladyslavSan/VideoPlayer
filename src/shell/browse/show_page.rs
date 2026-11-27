@@ -155,7 +155,9 @@ impl Pages {
                     show,
                     number,
                     episodes,
-                    sonarr: sonarr.get(&number).map(|s| drawing.season_say(show, s, cx)),
+                    sonarr: sonarr
+                        .get(&number)
+                        .map(|s| drawing.season_say(show, s, &self.motion, cx)),
                 };
                 season_block::block(&self.season_host(), season, cx)
             })

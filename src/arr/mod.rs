@@ -149,6 +149,30 @@ impl Release {
         activity::quality_name(self.quality.as_ref()?)
     }
 
+    /// Lines of the picture (2160, 1080, …); 0 when unknown.
+    pub fn resolution(&self) -> u64 {
+        self.quality
+            .as_ref()
+            .and_then(|q| q["quality"]["resolution"].as_u64())
+            .unwrap_or(0)
+    }
+
+    /// How good the source is, higher better: a Blu-ray remux, a Blu-ray
+    /// encode, WEB-DL, WEBRip, TV, DVD, then unknown.
+    pub fn source_rank(&self) -> u8 {
+        let source = self.quality.as_ref().map(|q| &q["quality"]["source"]);
+        match source.and_then(Value::as_str) {
+            Some("blurayRaw") => 7,
+            Some("bluray") => 6,
+            Some("web") => 5,
+            Some("webRip") => 4,
+            Some("televisionRaw") => 3,
+            Some("television") => 2,
+            Some("dvd") => 1,
+            _ => 0,
+        }
+    }
+
     pub fn languages(&self) -> Vec<String> {
         self.languages
             .iter()
@@ -591,6 +615,24 @@ mod tests {
         assert_eq!(releases[0].quality().as_deref(), Some("WEBDL-1080p"));
         assert_eq!(releases[0].languages(), ["English"]);
         assert_eq!(releases[2].rejections(), ["Size too big"]);
+    }
+
+    #[test]
+    fn ranks_a_release_s_quality() {
+        let release = |quality: Value| -> Release {
+            serde_json::from_value(json!({
+                "guid": "a", "indexerId": 1, "title": "Show.S01", "quality": quality
+            }))
+            .unwrap()
+        };
+        let remux = release(json!({"quality": {"name": "Bluray-2160p Remux",
+            "source": "blurayRaw", "resolution": 2160}}));
+        assert_eq!((remux.resolution(), remux.source_rank()), (2160, 7));
+        let web = release(json!({"quality": {"name": "WEBDL-1080p",
+            "source": "web", "resolution": 1080}}));
+        assert_eq!((web.resolution(), web.source_rank()), (1080, 5));
+        let unknown = release(Value::Null);
+        assert_eq!((unknown.resolution(), unknown.source_rank()), (0, 0));
     }
 
     #[test]

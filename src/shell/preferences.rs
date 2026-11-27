@@ -3,6 +3,7 @@
 //! Settings changes them; the shell reads them when a video starts.
 
 use super::posters::{DIMMEST, Light};
+use super::sonarr::ReleaseChoices;
 use crate::jellyfin::Quality;
 use crate::library::Db;
 use crate::player::controls::Controls;
@@ -17,6 +18,8 @@ const MEDIA_SKIP_BUTTONS: &str = "media_skip_buttons";
 const SOUND_ON: &str = "night_mode";
 /// Which sound filter is picked, and the custom tunings (`SoundSettings`, as JSON).
 const SOUND_SETTINGS: &str = "night_mode_profiles";
+/// How Sonarr's release lists are arranged (`ReleaseChoices`, as JSON).
+const RELEASE_LIST: &str = "release_list";
 const POSTER_REST: &str = "poster_brightness";
 const POSTER_LIT: &str = "poster_hover_brightness";
 /// Poster brightness at rest and lit, as fractions of the picture's own.
@@ -118,6 +121,19 @@ impl<'a> Preferences<'a> {
         }
     }
 
+    /// How Sonarr's release lists are arranged.
+    pub(super) fn release_choices(self) -> ReleaseChoices {
+        self.text(RELEASE_LIST)
+            .map(|json| ReleaseChoices::from_json(&json))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_release_choices(self, choices: &ReleaseChoices) {
+        if let Err(e) = self.db.set_setting(RELEASE_LIST, &choices.to_json()) {
+            eprintln!("[settings] saving how release lists are arranged: {e:#}");
+        }
+    }
+
     /// How bright posters are, at rest and under the mouse.
     pub(super) fn poster_light(self) -> Light {
         let read = |key: &str, default: f32| {
@@ -209,6 +225,20 @@ mod tests {
         assert_eq!(preferences.volume(), 42.0);
         preferences.remember_volume(0.0);
         assert_eq!(preferences.volume(), 42.0);
+        Ok(())
+    }
+
+    #[test]
+    fn release_lists_are_arranged_as_last_chosen() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let preferences = Preferences::of(&db);
+        assert_eq!(preferences.release_choices(), ReleaseChoices::default());
+        let choices = ReleaseChoices {
+            show_rejected: true,
+            ..ReleaseChoices::default()
+        };
+        preferences.set_release_choices(&choices);
+        assert_eq!(preferences.release_choices(), choices);
         Ok(())
     }
 

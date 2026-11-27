@@ -122,13 +122,13 @@ impl Drawing {
         }
     }
 
-    /// What Sonarr says about a season, in a season's row: the text, its
-    /// colour, the buttons (Choose Release, Download), and its release
-    /// list when open.
+    /// A season's row as Sonarr has it: words, colour, buttons (Choose
+    /// Release, Download) and the release list while open.
     pub(in crate::shell) fn season_say<V: 'static>(
         &self,
         show: &str,
         season: &SeasonSummary,
+        motion: &Motion,
         cx: &mut Context<V>,
     ) -> SonarrSay {
         let number = season.number;
@@ -143,13 +143,24 @@ impl Drawing {
         // An open list can always be closed again.
         if choosing || (season.missing > 0 && season.downloading == 0) {
             let (shows, show) = (self.shows.clone(), show.to_string());
-            buttons.push(widgets::button(
+            let label = if choosing {
+                "Hide Releases"
+            } else {
+                "Choose Release"
+            };
+            let label = motion.changing_text(
+                format!("sonarr-choose-label-{show}-{number}"),
+                label,
+                |text| div().whitespace_nowrap().child(text),
+            );
+            // As wide as the longer label, so the button keeps its width.
+            let label = div()
+                .relative()
+                .child(div().opacity(0.0).child("Choose Release"))
+                .child(div().absolute().top_0().left_0().child(label));
+            buttons.push(widgets::button_with(
                 SharedString::from(format!("sonarr-choose-{number}")),
-                if choosing {
-                    "Hide Releases"
-                } else {
-                    "Choose Release"
-                },
+                label,
                 cx,
                 move |_, _, cx| {
                     let show = show.clone();
@@ -173,7 +184,7 @@ impl Drawing {
             status: status.text,
             color: status.color,
             buttons,
-            panel: self.release_panel(show, number, cx),
+            panel: self.release_panel(show, number, motion, cx),
         }
     }
 }

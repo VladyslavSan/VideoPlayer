@@ -17,6 +17,16 @@ pub(super) fn button<V: 'static>(
     cx: &mut Context<V>,
     action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> AnyElement {
+    button_with(id, label.into(), cx, action)
+}
+
+/// A small button showing `content` (text that changes in place, say).
+pub(super) fn button_with<V: 'static>(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    cx: &mut Context<V>,
+    action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> AnyElement {
     div()
         .id(id.into())
         .flex_none()
@@ -27,7 +37,7 @@ pub(super) fn button<V: 'static>(
         .bg(rgba(0xffffff14))
         .hover(|s| s.bg(rgba(0xffffff26)))
         .cursor_pointer()
-        .child(label.into())
+        .child(content)
         .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| action(view, window, cx)))
         .into_any_element()
 }

@@ -53,7 +53,7 @@ impl Motion {
     }
 
     /// Whether what's drawn now may animate: motion is on, and the page stays.
-    fn animates(&self) -> bool {
+    pub(in crate::shell) fn animates(&self) -> bool {
         crate::motion::enabled() && !self.leaving.get()
     }
 }

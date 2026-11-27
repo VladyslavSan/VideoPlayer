@@ -36,7 +36,8 @@ impl Models {
         .detach();
         let downloads = cx.new(|cx| Downloads::new(connections.clone(), library.clone(), cx));
         cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
-        let shows = cx.new(|_| sonarr::Shows::new(connections.clone()));
+        let db = profile.db.clone();
+        let shows = cx.new(|_| sonarr::Shows::new(connections.clone(), db));
         cx.observe(&shows, |_, _, cx| cx.notify()).detach();
         Self {
             library,
