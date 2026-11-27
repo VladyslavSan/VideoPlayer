@@ -3,7 +3,7 @@
 //! Settings changes them; the shell reads them when a video starts.
 
 use super::posters::{DIMMEST, Light};
-use super::sonarr::ReleaseChoices;
+use super::sonarr::{CheckEvery, ReleaseChoices, SeasonWatch};
 use crate::jellyfin::Quality;
 use crate::library::Db;
 use crate::player::controls::Controls;
@@ -20,6 +20,10 @@ const SOUND_ON: &str = "night_mode";
 const SOUND_SETTINGS: &str = "night_mode_profiles";
 /// How Sonarr's release lists are arranged (`ReleaseChoices`, as JSON).
 const RELEASE_LIST: &str = "release_list";
+/// The seasons being watched until they're complete (`SeasonWatch`es, as JSON).
+const SEASON_WATCHES: &str = "season_watches";
+/// How often watched seasons are checked (`CheckEvery`).
+const WATCH_CHECKS: &str = "season_watch_checks";
 const POSTER_REST: &str = "poster_brightness";
 const POSTER_LIT: &str = "poster_hover_brightness";
 /// Poster brightness at rest and lit, as fractions of the picture's own.
@@ -131,6 +135,35 @@ impl<'a> Preferences<'a> {
     pub(super) fn set_release_choices(self, choices: &ReleaseChoices) {
         if let Err(e) = self.db.set_setting(RELEASE_LIST, &choices.to_json()) {
             eprintln!("[settings] saving how release lists are arranged: {e:#}");
+        }
+    }
+
+    /// The seasons being watched; none if what was saved can't be read.
+    pub(super) fn season_watches(self) -> Vec<SeasonWatch> {
+        let saved = self.text(SEASON_WATCHES);
+        saved
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_season_watches(self, watches: &[SeasonWatch]) {
+        let json = serde_json::to_string(watches).unwrap_or_default();
+        if let Err(e) = self.db.set_setting(SEASON_WATCHES, &json) {
+            eprintln!("[settings] saving the watched seasons: {e:#}");
+        }
+    }
+
+    /// How often watched seasons are checked.
+    pub(super) fn watch_checks(self) -> CheckEvery {
+        let saved = self.text(WATCH_CHECKS);
+        saved.map_or_else(CheckEvery::default, |saved| {
+            CheckEvery::from_setting(&saved)
+        })
+    }
+
+    pub(super) fn set_watch_checks(self, every: CheckEvery) {
+        if let Err(e) = self.db.set_setting(WATCH_CHECKS, every.setting()) {
+            eprintln!("[settings] saving how often seasons are checked: {e:#}");
         }
     }
 

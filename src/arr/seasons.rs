@@ -154,6 +154,39 @@ pub fn summarize(
     seasons.into_values().collect()
 }
 
+/// A last episode without a finale mark ends its season once this long
+/// passes with no episode after it (in seconds): a week and a day.
+const NOTHING_NEW_FOR: i64 = 8 * 86_400;
+
+/// How a season ends: when its last known episode airs, and whether the
+/// season is over by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeasonEnd {
+    /// When the last episode airs or aired (Unix seconds), if dated.
+    pub last_airs: Option<i64>,
+    /// When the season finished airing; None while episodes are to come.
+    pub finished: Option<i64>,
+}
+
+/// How a season ends. It's over once every episode has aired and the last
+/// is marked a finale, or nothing new followed it for a week and a day.
+pub fn season_end(episodes: &[Episode], season: u32, now: i64) -> SeasonEnd {
+    let season: Vec<&Episode> = episodes
+        .iter()
+        .filter(|e| e.season_number == season)
+        .collect();
+    let last = season.iter().max_by_key(|e| e.episode_number);
+    let last_airs = last.and_then(|e| e.air_date_utc.as_deref().and_then(parse_utc));
+    let all_aired = !season.is_empty() && season.iter().all(|e| aired(e, now));
+    let marked =
+        last.is_some_and(|e| matches!(e.finale_type.as_deref(), Some("season" | "series")));
+    let finished = last_airs.filter(|at| all_aired && (marked || now - at >= NOTHING_NEW_FOR));
+    SeasonEnd {
+        last_airs,
+        finished,
+    }
+}
+
 /// The next episode to air, if one has a date.
 pub fn next_airing(episodes: &[Episode], now: i64) -> Option<(&Episode, i64)> {
     episodes
@@ -179,7 +212,46 @@ mod tests {
             has_file: file,
             overview: None,
             runtime: None,
+            finale_type: None,
         }
+    }
+
+    #[test]
+    fn a_season_ends_at_its_finale_or_a_quiet_week() {
+        let day = 86_400;
+        let now = parse_utc("2026-11-27T00:00:00Z").unwrap();
+        // Dates by how many days before `now` they are.
+        let date = |days_ago: u32| Some(format!("2026-11-{:02}T00:00:00Z", 27 - days_ago));
+        let finale = |mut e: Episode| {
+            e.finale_type = Some("season".into());
+            e
+        };
+        let mut to_come = vec![
+            episode(1, 2, 1, date(14).as_deref(), false),
+            finale(episode(2, 2, 2, Some("2026-12-04T00:00:00Z"), false)),
+        ];
+        let end = season_end(&to_come, 2, now);
+        assert_eq!(end.last_airs, Some(now + 7 * day));
+        assert_eq!(end.finished, None);
+        to_come[1].air_date_utc = date(1);
+        assert_eq!(season_end(&to_come, 2, now).finished, Some(now - day));
+        // No finale mark: over only once nothing new came for a while.
+        let unmarked = |days_ago| vec![episode(1, 2, 1, date(days_ago).as_deref(), false)];
+        assert_eq!(season_end(&unmarked(3), 2, now).finished, None);
+        assert_eq!(
+            season_end(&unmarked(9), 2, now).finished,
+            Some(now - 9 * day)
+        );
+        // A midseason finale doesn't end it, and an undated episode is to come.
+        let mut midseason = episode(1, 2, 1, date(1).as_deref(), false);
+        midseason.finale_type = Some("midseason".into());
+        assert_eq!(season_end(&[midseason], 2, now).finished, None);
+        let undated = vec![
+            finale(episode(1, 2, 1, date(20).as_deref(), false)),
+            episode(2, 2, 2, None, false),
+        ];
+        assert_eq!(season_end(&undated, 2, now).finished, None);
+        assert_eq!(season_end(&[], 2, now).finished, None);
     }
 
     #[test]
@@ -200,6 +272,7 @@ mod tests {
         let future = Some("2027-01-01T00:00:00Z");
         let series = Series {
             id: 1,
+            title: "Dark".into(),
             seasons: vec![SeriesSeason {
                 season_number: 2,
                 monitored: true,

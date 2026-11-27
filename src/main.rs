@@ -11,6 +11,7 @@ mod library;
 mod media_session;
 mod motion;
 mod net;
+mod notify;
 mod player;
 mod secrets;
 mod shell;

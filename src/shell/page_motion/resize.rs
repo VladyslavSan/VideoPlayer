@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{AnyElement, IntoElement, SharedString, canvas, div, prelude::*, px};
 
@@ -17,13 +17,18 @@ use crate::motion::{self, RESIZE};
 /// Less than this is the box's pixel rounding moving as it does, not a
 /// new size; following it would restart the easing every frame.
 const MOVED: f32 = 2.0;
+/// A size changing again this soon is content that eases by itself (a
+/// box like this inside): followed as it goes, not eased after.
+const STILL_MOVING: Duration = Duration::from_millis(100);
 
-/// A box's height: easing from `from` to `to` since `started`.
+/// A box's height: easing from `from` to `to` since `started`, and when
+/// its content last changed size.
 #[derive(Clone, Copy)]
 struct Height {
     from: f32,
     to: f32,
     started: Instant,
+    changed: Option<Instant>,
 }
 
 impl Height {
@@ -32,6 +37,21 @@ impl Height {
             from: height,
             to: height,
             started: Instant::now(),
+            changed: None,
+        }
+    }
+
+    /// The content now measures `natural`: eases there, or follows it
+    /// if it changed a moment ago too (it's easing by itself).
+    fn changed_to(&self, natural: f32) -> Self {
+        let now = Instant::now();
+        let following = self.changed.is_some_and(|at| now - at < STILL_MOVING);
+        let from = if following { natural } else { self.now() };
+        Self {
+            from,
+            to: natural,
+            started: now,
+            changed: Some(now),
         }
     }
 
@@ -85,17 +105,17 @@ impl Motion {
                         heights.insert(id.clone(), Height::settled(natural));
                     }
                     Some(height) if (height.to - natural).abs() > MOVED => {
-                        *height = Height {
-                            from: height.now(),
-                            to: natural,
-                            started: Instant::now(),
-                        };
+                        *height = height.changed_to(natural);
                         window.refresh();
                     }
                     // At rest, a hair taller (rounding) so nothing's
                     // clipped; never back, or it could flip every frame.
                     Some(height) if !height.moving() && natural > height.to => {
-                        *height = Height::settled(natural);
+                        let changed = height.changed;
+                        *height = Height {
+                            changed,
+                            ..Height::settled(natural)
+                        };
                         window.refresh();
                     }
                     Some(_) => {}
@@ -140,8 +160,19 @@ mod tests {
             from: 24.0,
             to: 120.0,
             started: Instant::now(),
+            changed: None,
         };
         assert!(height.now() < 30.0);
         assert!(height.moving());
+    }
+
+    #[test]
+    fn content_easing_by_itself_is_followed() {
+        let first = Height::settled(100.0).changed_to(90.0);
+        assert!(first.moving() && first.now() > 99.0);
+        // Changing again at once: it moves by itself, so the box keeps up.
+        let next = first.changed_to(80.0);
+        assert_eq!(next.now(), 80.0);
+        assert!(!next.moving());
     }
 }

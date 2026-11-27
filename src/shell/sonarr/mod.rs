@@ -1,13 +1,14 @@
 //! What Sonarr says about shows: the seasons a show is missing, a Download
-//! for each, their download progress, and the next air date. For shows on
-//! a Jellyfin server with Sonarr set up, and for shows Sonarr keeps that
-//! Jellyfin doesn't have yet. `Shows` asks Sonarr and keeps the answers;
-//! a page draws them from a `Drawing`.
+//! for each, their download progress, the next air date, and the seasons
+//! watched until complete. For shows on Jellyfin servers with Sonarr, and
+//! shows Sonarr keeps that Jellyfin lacks. `Shows` asks Sonarr and keeps
+//! the answers; a page draws them from a `Drawing`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use futures::channel::mpsc::UnboundedSender;
 use gpui::{Context, Entity, SharedString};
 
 use super::episode_list::EpisodeLine;
@@ -20,11 +21,16 @@ mod drawing;
 mod release_order;
 mod releases;
 mod status;
+mod watch;
+mod watch_drawing;
+mod watching;
 
 pub(super) use drawing::Drawing;
 pub(super) use release_order::ReleaseChoices;
 use releases::{Rearranged, ReleasePanel};
 use status::Request;
+pub(super) use watch::{CheckEvery, SeasonWatch};
+pub(super) use watching::WatchOpened;
 
 /// How often an open show page asks again while something downloads.
 const POLL: Duration = Duration::from_secs(10);
@@ -43,7 +49,10 @@ enum Answer {
 #[derive(Clone)]
 struct SonarrShow {
     series: i64,
+    title: String,
     seasons: Vec<SeasonSummary>,
+    /// When each season's last episode airs or aired, if dated.
+    last_airs: BTreeMap<u32, i64>,
     next: Option<NextEpisode>,
     /// Every episode, by season.
     episodes: BTreeMap<u32, Vec<EpisodeLine>>,
@@ -89,7 +98,7 @@ pub(super) fn tracked_show(server: i64, id: i64) -> String {
 }
 
 /// The server and Sonarr id in a name from [`tracked_show`].
-fn parse_tracked_show(show: &str) -> Option<(i64, i64)> {
+pub(super) fn parse_tracked_show(show: &str) -> Option<(i64, i64)> {
     let (server, id) = show.strip_prefix(TRACKED)?.split_once(':')?;
     Some((server.parse().ok()?, id.parse().ok()?))
 }
@@ -108,6 +117,42 @@ struct State {
     release_choices: ReleaseChoices,
     /// The last time they were arranged anew, and how they were before.
     rearranged: Option<Rearranged>,
+    /// The seasons watched until complete.
+    watches: Vec<SeasonWatch>,
+    /// Watches just stopped, while they fade out.
+    unwatched: HashMap<SeasonKey, Unwatched>,
+    /// Each server's Sonarr indexers, by name, once asked for.
+    indexers: HashMap<i64, Vec<String>>,
+    /// Indexers just preferred or not, while their chips fade.
+    preferred_changes: Vec<PreferredChange>,
+    /// Seasons whose watch was stopped here; their rows stay until reopened.
+    kept: HashSet<SeasonKey>,
+}
+
+/// A watch just stopped, fading out.
+#[derive(Clone)]
+struct Unwatched {
+    at: Instant,
+    watch: SeasonWatch,
+}
+
+/// An indexer just preferred for a watch, or no longer.
+#[derive(Clone)]
+struct PreferredChange {
+    at: Instant,
+    change: u64,
+    key: SeasonKey,
+    indexer: String,
+    was: bool,
+}
+
+impl SeasonWatch {
+    fn key(&self) -> SeasonKey {
+        SeasonKey {
+            show: self.show.clone(),
+            season: self.season,
+        }
+    }
 }
 
 impl State {
@@ -119,6 +164,11 @@ impl State {
         }
         let place = self.places.get(show)?;
         Some((place.server, SeriesRef::Tvdb(place.tvdb.clone())))
+    }
+
+    /// The season's watch, if it's watched.
+    fn watch(&self, key: &SeasonKey) -> Option<&SeasonWatch> {
+        self.watches.iter().find(|w| w.key() == *key)
     }
 
     /// The requests made on a show's seasons.
@@ -144,12 +194,18 @@ pub(super) struct Shows {
     open: Option<String>,
     /// Counts release lists opened and rearranged, to key their fades.
     changes: u64,
+    /// The watched seasons being checked.
+    checking: HashSet<SeasonKey>,
+    /// Where a click on a watch's notification goes: its show's name.
+    clicks: Option<UnboundedSender<String>>,
 }
 
 impl Shows {
     pub(super) fn new(connections: Entity<Connections>, db: Rc<Db>) -> Self {
+        let preferences = Preferences::of(&db);
         let state = State {
-            release_choices: Preferences::of(&db).release_choices(),
+            release_choices: preferences.release_choices(),
+            watches: preferences.season_watches(),
             ..State::default()
         };
         Self {
@@ -159,6 +215,8 @@ impl Shows {
             asking: HashSet::new(),
             open: None,
             changes: 0,
+            checking: HashSet::new(),
+            clicks: None,
         }
     }
 
@@ -180,13 +238,17 @@ impl Shows {
     /// Asks Sonarr about a library show (again), `place` being where it is
     /// there. See [`Self::ask`].
     pub(super) fn load(&mut self, show: String, place: Place, cx: &mut Context<Self>) {
-        self.state_mut().places.insert(show.clone(), place);
+        let state = self.state_mut();
+        state.places.insert(show.clone(), place);
+        state.kept.retain(|key| key.show != show);
         self.ask(show, cx);
     }
 
     /// Asks Sonarr about a show from its own list (again).
     pub(super) fn load_tracked(&mut self, server: i64, id: i64, cx: &mut Context<Self>) {
-        self.ask(tracked_show(server, id), cx);
+        let show = tracked_show(server, id);
+        self.state_mut().kept.retain(|key| key.show != show);
+        self.ask(show, cx);
     }
 
     /// The Sonarr for a show's server, and how to find the show there.
@@ -233,6 +295,11 @@ impl Shows {
                     _ => false,
                 };
                 this.state_mut().answers.insert(show.clone(), answer);
+                // A watched season's page lists the indexers to wait for.
+                let watched = this.state.watches.iter().find(|w| w.show == show);
+                if let Some(server) = watched.map(|w| w.server) {
+                    this.load_indexers(server, cx);
+                }
                 cx.notify();
                 if busy {
                     this.ask_again_soon(show, cx);
@@ -320,6 +387,15 @@ fn fetch(client: &Client, series: SeriesRef) -> anyhow::Result<Option<SonarrShow
     let queue = client.queue(series.id)?;
     let now = crate::library::now();
     let seasons = arr::summarize(&series, &episodes, &queue, now);
+    let last_airs = seasons
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.number,
+                arr::season_end(&episodes, s.number, now).last_airs?,
+            ))
+        })
+        .collect();
     let next = arr::next_airing(&episodes, now).map(|(e, at)| {
         let label = format!("S{}E{}", e.season_number, e.episode_number);
         let label = match e.title.as_deref().filter(|t| !t.is_empty()) {
@@ -340,7 +416,9 @@ fn fetch(client: &Client, series: SeriesRef) -> anyhow::Result<Option<SonarrShow
     }
     Ok(Some(SonarrShow {
         series: series.id,
+        title: series.title,
         seasons,
+        last_airs,
         next,
         episodes: by_season,
     }))

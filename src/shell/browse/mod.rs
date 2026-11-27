@@ -51,6 +51,8 @@ pub(super) enum Event {
     Played { key: String, start_at: StartAt },
     /// Show the Jellyfin sign-in form.
     ConnectAsked,
+    /// Show a watched season's show, by its name here.
+    WatchOpened { show: String },
 }
 
 /// What the pages are made with: the shell's models, and what it shares

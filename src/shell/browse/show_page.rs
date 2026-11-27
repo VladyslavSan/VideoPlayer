@@ -39,7 +39,7 @@ fn next_episode<'a>(items: impl Iterator<Item = &'a Item>, show: &str) -> Option
 impl Pages {
     /// Asks the shell for a show's page, with the season being watched
     /// open, and the show's server and Sonarr for what they know of it.
-    pub(super) fn open_show(&mut self, name: String, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_show(&mut self, name: String, cx: &mut Context<Self>) {
         self.prepare_show(&name, cx);
         cx.emit(Event::ShowOpened {
             name,

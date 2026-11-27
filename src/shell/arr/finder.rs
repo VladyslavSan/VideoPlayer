@@ -17,7 +17,7 @@ use gpui::{
 use super::{Pages, fnv, noun, subject};
 use crate::arr::connections::{ConnectedApp, Id};
 use crate::arr::{AddOptions, Candidate, Kind, Monitor, Setup};
-use crate::shell::widgets::{self, chips};
+use crate::shell::widgets::{self, Choices, chips};
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT};
 
 /// Typing stops for this long before the apps are asked.
@@ -815,9 +815,7 @@ impl Pages {
             .map(|(i, label)| (label, i == options.root))
             .collect();
         let mut children = vec![chips(
-            "add-root",
-            "Folder",
-            roots,
+            choices("add-root", "Folder", roots),
             cx,
             |this: &mut Self, i| {
                 this.change_options(|o, setup| {
@@ -839,9 +837,7 @@ impl Pages {
             .collect();
         let ids: Vec<i64> = setup.profiles.iter().map(|p| p.id).collect();
         children.push(chips(
-            "add-profile",
-            "Quality profile",
-            profiles,
+            choices("add-profile", "Quality profile", profiles),
             cx,
             move |this: &mut Self, i| {
                 let id = ids[i];
@@ -854,27 +850,34 @@ impl Pages {
                 .map(|m| (m.label().to_string(), *m == options.monitor))
                 .collect();
             children.push(chips(
-                "add-monitor",
-                "Monitor",
-                monitors,
+                choices("add-monitor", "Monitor", monitors),
                 cx,
                 |this: &mut Self, i| this.change_options(|o, _| o.monitor = Monitor::ALL[i]),
             ));
         }
         let can_search = !(kind == Kind::Sonarr && options.monitor == Monitor::None);
         if can_search {
+            let then = vec![
+                ("Start searching now".into(), options.search),
+                ("Just add it".into(), !options.search),
+            ];
             children.push(chips(
-                "add-search",
-                "Then",
-                vec![
-                    ("Start searching now".into(), options.search),
-                    ("Just add it".into(), !options.search),
-                ],
+                choices("add-search", "Then", then),
                 cx,
                 |this: &mut Self, i| this.change_options(|o, _| o.search = i == 0),
             ));
         }
         children
+    }
+}
+
+/// A row of choices; its picks switch at once, not fading yet.
+fn choices<'a>(id: &'a str, title: &'a str, options: Vec<(String, bool)>) -> Choices<'a> {
+    Choices {
+        id,
+        title,
+        options,
+        was: None,
     }
 }
 

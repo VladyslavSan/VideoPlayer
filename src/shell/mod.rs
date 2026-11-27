@@ -182,6 +182,7 @@ impl Shell {
             playback,
         };
         shell.watch_window(window, cx);
+        shell.watch_seasons(window, cx);
         if let Some(dir) = crate::test_window::capture_dir() {
             shell.serve_test_captures(dir, window, cx);
         }
@@ -211,6 +212,42 @@ impl Shell {
             this.library.update(cx, |library, cx| library.came_back(cx));
         })
         .detach();
+    }
+
+    /// Starts checking the watched seasons; a click on one's notification
+    /// brings the window up on its show.
+    fn watch_seasons(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(
+            &self.shows,
+            window,
+            |this, _, opened: &sonarr::WatchOpened, window, cx| {
+                if !crate::test_window::enabled() {
+                    window.activate_window();
+                }
+                this.open_watched(&opened.show, cx);
+            },
+        )
+        .detach();
+        self.shows.update(cx, |shows, cx| shows.keep_watch(cx));
+    }
+
+    /// Shows a watched season's show, by its name here.
+    fn open_watched(&mut self, show: &str, cx: &mut Context<Self>) {
+        match sonarr::parse_tracked_show(show) {
+            Some((server, id)) => {
+                let app = Id {
+                    server,
+                    kind: Kind::Sonarr,
+                };
+                self.arr
+                    .update(cx, |pages, cx| pages.open_tracked(app, id, cx));
+            }
+            None => {
+                let name = show.to_string();
+                let pages = &self.library_pages;
+                pages.update(cx, |pages, cx| pages.open_show(name, cx));
+            }
+        }
     }
 
     /// What the Sonarr and Radarr pages ask for: another page.
@@ -288,6 +325,7 @@ impl Shell {
                 StartAt::Beginning => self.play_from_start(key, window, cx),
             },
             browse::Event::ConnectAsked => self.open_connect(window, cx),
+            browse::Event::WatchOpened { show } => self.open_watched(show, cx),
         }
         cx.notify();
     }

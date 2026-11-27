@@ -124,7 +124,7 @@ impl Pages {
     }
 
     /// Opens the page of something `app` tracks that the library lacks.
-    pub(super) fn open_tracked(&mut self, app: Id, id: i64, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn open_tracked(&mut self, app: Id, id: i64, cx: &mut Context<Self>) {
         cx.emit(Event::TrackedOpened { app, id });
         if app.kind == Kind::Sonarr {
             // Fresh each time the page opens.

@@ -45,7 +45,7 @@ impl Drawing {
     }
 
     /// The seasons Sonarr has something to say about: missing episodes,
-    /// downloads, or a Download pressed.
+    /// downloads, a Download pressed, or a watch.
     pub(in crate::shell) fn wanted_seasons(&self, show: &str) -> Vec<&SeasonSummary> {
         let Some(Answer::Ready(found)) = self.state.answers.get(show) else {
             return Vec::new();
@@ -61,7 +61,7 @@ impl Drawing {
                     show: show.to_string(),
                     season: s.number,
                 };
-                s.wanted() || self.state.requests.contains_key(&key)
+                s.wanted() || self.state.requests.contains_key(&key) || self.has_watch(&key)
             })
             .collect()
     }
@@ -123,7 +123,7 @@ impl Drawing {
     }
 
     /// A season's row as Sonarr has it: words, colour, buttons (Choose
-    /// Release, Download) and the release list while open.
+    /// Release, Download, Notify) and its watch and release list.
     pub(in crate::shell) fn season_say<V: 'static>(
         &self,
         show: &str,
@@ -180,11 +180,27 @@ impl Drawing {
                 },
             ));
         }
+        buttons.extend(self.watch_button(&key, season, motion, cx));
+        let panels: Vec<AnyElement> = [
+            self.watch_panel(&key, motion, cx),
+            self.release_panel(show, number, motion, cx),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let panel = (!panels.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .children(panels)
+                .into_any_element()
+        });
         SonarrSay {
             status: status.text,
             color: status.color,
             buttons,
-            panel: self.release_panel(show, number, motion, cx),
+            panel,
         }
     }
 }

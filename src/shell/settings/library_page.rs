@@ -1,6 +1,6 @@
 //! Settings → Library: the Jellyfin servers signed in to (each with its
 //! streaming quality, its Sonarr and Radarr, and Sign Out), the sign-in
-//! form, and the local folders.
+//! form, the local folders, and how often watched seasons are checked.
 
 use std::path::Path;
 
@@ -11,6 +11,8 @@ use gpui::{
 
 use super::{Settings, line, note, row};
 use crate::jellyfin::{QUALITIES, Quality, Server};
+use crate::shell::sonarr::CheckEvery;
+use crate::shell::widgets::Choices;
 use crate::shell::{self, MUTED, widgets};
 use crate::ui::menu;
 
@@ -64,7 +66,33 @@ impl Settings {
         vec![
             widgets::section("Jellyfin servers", self.servers(window, cx)),
             widgets::section("Folders", self.folders(cx)),
+            widgets::section("Watched seasons", self.watch_checks(cx)),
         ]
+    }
+
+    /// How often seasons watched until complete are checked.
+    fn watch_checks(&self, cx: &mut Context<Self>) -> gpui::Div {
+        const ROW: &str = "watch-checks";
+        let chosen = self.preferences().watch_checks();
+        let options = CheckEvery::ALL
+            .into_iter()
+            .map(|every| (every.label().to_string(), every == chosen))
+            .collect();
+        let before = CheckEvery::ALL.iter().position(|every| *every == chosen);
+        let choices = Choices {
+            id: ROW,
+            title: "Check with Sonarr",
+            options,
+            was: self.repicked(ROW),
+        };
+        let chips = widgets::chips(choices, cx, move |this: &mut Self, index| {
+            this.note_pick(ROW, before);
+            this.preferences().set_watch_checks(CheckEvery::ALL[index]);
+        });
+        div().flex().flex_col().gap_3().child(chips).child(note(
+            "How often the app asks whether a watched season has finished airing and, once it \
+             has, searches your indexers for a season pack. Only while the app is open.",
+        ))
     }
 
     /// The servers signed in to, then the sign-in form or the button opening it.

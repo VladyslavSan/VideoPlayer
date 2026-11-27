@@ -26,7 +26,7 @@ pub use add::{Habits, RootFolder, Tag};
 pub use library::{Art, Have, Tracked};
 pub use metadata::{Collection, CollectionMovie, MetaEpisode, show_episodes};
 pub use picture::readable;
-pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, summarize};
+pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -82,6 +82,8 @@ pub struct Status {
 pub struct Series {
     pub id: i64,
     #[serde(default)]
+    pub title: String,
+    #[serde(default)]
     pub seasons: Vec<SeriesSeason>,
 }
 
@@ -107,6 +109,18 @@ pub struct Episode {
     pub overview: Option<String>,
     #[serde(default)]
     pub runtime: Option<u32>,
+    /// "season", "series" or "midseason" when it ends one of those.
+    #[serde(default)]
+    pub finale_type: Option<String>,
+}
+
+/// An indexer set up in Sonarr.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Indexer {
+    pub name: String,
+    #[serde(default)]
+    pub enable_interactive_search: bool,
 }
 
 /// A release an indexer offers, with Sonarr's verdict on it.
@@ -397,6 +411,13 @@ impl Client {
             .get(&format!("/release?seriesId={series}&seasonNumber={season}"))?;
         sort_releases(&mut releases);
         Ok(releases)
+    }
+
+    /// The indexers that can be searched by hand, by name.
+    pub fn indexers(&self) -> Result<Vec<String>> {
+        let indexers: Vec<Indexer> = self.get("/indexer")?;
+        let searchable = indexers.into_iter().filter(|i| i.enable_interactive_search);
+        Ok(searchable.map(|i| i.name).collect())
     }
 
     /// Sends a release to the download client, like the download button in

@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle, FontWeight, KeyDownEvent,
@@ -19,8 +20,10 @@ use super::posters::Light;
 use super::preferences::Preferences;
 use super::sliders::Sliders;
 use super::switches::Switches;
+use super::widgets::Repicked;
 use crate::arr::connections::{self, Apps, Connections};
 use crate::library::{Catalog, Library, Profile};
+use crate::motion::APPEAR;
 use crate::ui::menu;
 
 mod app_forms;
@@ -153,6 +156,17 @@ pub(super) struct Settings {
     switches: Switches,
     sliders: Sliders,
     poster_light: Light,
+    /// Choices just picked in rows of choices, while they fade.
+    picked: Vec<Picked>,
+    /// Counts the picks, to key their fades.
+    picks: u64,
+}
+
+/// A pick in a row of choices.
+struct Picked {
+    row: String,
+    was: Repicked,
+    at: Instant,
 }
 
 impl EventEmitter<Event> for Settings {}
@@ -193,6 +207,8 @@ impl Settings {
             switches: Switches::default(),
             sliders: Sliders::default(),
             poster_light,
+            picked: Vec::new(),
+            picks: 0,
         };
         settings.sync_app_forms(cx);
         settings
@@ -235,6 +251,30 @@ impl Settings {
     /// The settings saved in the library database.
     fn preferences(&self) -> Preferences<'_> {
         Preferences::of(&self.profile.db)
+    }
+
+    /// Remembers a pick in a row of choices (by its id), and which choice
+    /// was picked before, so the change fades.
+    fn note_pick(&mut self, row: &str, before: Option<usize>) {
+        self.picks += 1;
+        let was = Repicked {
+            index: before,
+            change: self.picks,
+        };
+        let row = row.to_string();
+        self.picked.retain(|p| p.at.elapsed() < APPEAR.time());
+        self.picked.push(Picked {
+            row,
+            was,
+            at: Instant::now(),
+        });
+    }
+
+    /// A row's last pick, while it fades.
+    fn repicked(&self, row: &str) -> Option<Repicked> {
+        let picked = self.picked.iter().rev().find(|p| p.row == row);
+        let fading = picked.filter(|p| p.at.elapsed() < APPEAR.time());
+        fading.map(|p| p.was)
     }
 
     /// Asks the library to change, then takes its catalog as it is now.

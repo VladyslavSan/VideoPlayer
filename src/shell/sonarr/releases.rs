@@ -331,24 +331,24 @@ impl Shows {
 }
 
 /// A chip that can be picked: its accent fades in or out when that changes.
-struct Chip {
-    id: SharedString,
-    content: AnyElement,
-    on: bool,
+pub(super) struct Chip {
+    pub id: SharedString,
+    pub content: AnyElement,
+    pub on: bool,
     /// How it was before the last change, while that fades.
-    was: Option<ChipWas>,
+    pub was: Option<ChipWas>,
 }
 
 /// Whether a chip was on before a change.
 #[derive(Clone, Copy)]
-struct ChipWas {
-    on: bool,
+pub(super) struct ChipWas {
+    pub on: bool,
     /// Which change.
-    change: u64,
+    pub change: u64,
 }
 
 impl Chip {
-    fn draw(self, motion: &Motion) -> Div {
+    pub(super) fn draw(self, motion: &Motion) -> Div {
         let Chip {
             id,
             content,
@@ -817,12 +817,12 @@ impl OpenList<'_> {
 }
 
 /// A line of muted or coloured text.
-fn note(text: String, color: u32) -> Div {
+pub(super) fn note(text: String, color: u32) -> Div {
     div().text_sm().text_color(rgb(color)).child(text)
 }
 
 /// A line of chips after its title.
-fn chip_row(title: &str, chips: Vec<AnyElement>) -> AnyElement {
+pub(super) fn chip_row(title: &str, chips: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_wrap()

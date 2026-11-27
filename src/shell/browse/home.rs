@@ -13,8 +13,9 @@ use super::item_cards::Titled;
 use super::shelves::{self, Grid, Origin, Sort, SourceEntry};
 use super::{Event, Pages};
 use crate::library::{self, Item};
+use crate::motion::APPEAR;
 use crate::shell::navigation::{Navigation, Screen};
-use crate::shell::{MUTED, TEXT, widgets};
+use crate::shell::{MUTED, TEXT, sonarr, widgets};
 
 /// Cards in each row.
 const ROW_LIMIT: usize = 20;
@@ -82,6 +83,11 @@ impl Pages {
                     .into_any_element(),
             );
         }
+        if scope == Scope::Everything {
+            // Always there, so its height eases as watches come and go.
+            let watched = div().children(self.watched_seasons(cx)).into_any_element();
+            rows.push(self.motion.resizing("home-watched", watched));
+        }
         if !self.items().any(|i| scope.holds(i)) {
             rows.push(self.nothing_here(scope, cx));
             return rows;
@@ -89,6 +95,34 @@ impl Pages {
         rows.extend(self.continue_row(scope, navigation, cx));
         rows.extend(self.latest_rows(scope, navigation, cx));
         rows
+    }
+
+    /// The seasons watched until complete, if any: what's known of each.
+    fn watched_seasons(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let drawing = sonarr::Drawing::of(&self.shows, cx);
+        let open = |_: &mut Self, show: String, cx: &mut Context<Self>| {
+            cx.emit(Event::WatchOpened { show });
+        };
+        let lines = drawing.watch_list(&self.motion, open, cx);
+        // The last one faded out: the title goes with it, in one fold.
+        let all_faded = drawing
+            .all_unwatched_at()
+            .is_some_and(|at| at.elapsed() >= APPEAR.time());
+        if lines.is_empty() || all_faded {
+            return None;
+        }
+        let title = div()
+            .text_lg()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("Watched Seasons");
+        let section = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_6()
+            .child(self.motion.arriving("home-watched-title", title))
+            .children(lines);
+        Some(self.motion.fading_out(drawing.all_unwatched_at(), section))
     }
 
     /// What a page with nothing on it says instead.

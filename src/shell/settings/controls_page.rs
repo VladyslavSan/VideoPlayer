@@ -10,6 +10,7 @@ use gpui::{
 
 use super::{Settings, note};
 use crate::player::controls::{Action, Controls, bindable, key_label};
+use crate::shell::widgets::{Choices, Repicked};
 use crate::shell::{ACCENT, MUTED, TEXT, widgets};
 
 const SKIP_CHOICES: [f64; 6] = [5.0, 10.0, 15.0, 30.0, 60.0, 85.0];
@@ -203,7 +204,10 @@ impl Settings {
             .flex()
             .flex_col()
             .gap_4()
-            .children(amounts.map(|amount| amount_chips(&amount, cx)))
+            .children(amounts.map(|amount| {
+                let was = self.repicked(amount.id);
+                amount_chips(&amount, was, cx)
+            }))
     }
 
     fn action_row(
@@ -259,22 +263,26 @@ impl Settings {
 }
 
 /// The row of choices for one amount; picking one saves it.
-fn amount_chips(amount: &Amount, cx: &mut Context<Settings>) -> AnyElement {
+fn amount_chips(amount: &Amount, was: Option<Repicked>, cx: &mut Context<Settings>) -> AnyElement {
     let (choices, current, set) = (amount.choices, amount.current, amount.set);
-    let options = choices
+    let options: Vec<(String, bool)> = choices
         .iter()
         .map(|choice| {
             let label = format!("{choice:.0} {}", amount.unit);
             (label, (*choice - current).abs() < 0.01)
         })
         .collect();
-    widgets::chips(
-        amount.id,
-        amount.title,
+    let (id, before) = (amount.id, options.iter().position(|(_, on)| *on));
+    let choices_row = Choices {
+        id,
+        title: amount.title,
         options,
-        cx,
-        move |this: &mut Settings, index| this.set_amount(set, choices[index]),
-    )
+        was,
+    };
+    widgets::chips(choices_row, cx, move |this: &mut Settings, index| {
+        this.note_pick(id, before);
+        this.set_amount(set, choices[index]);
+    })
 }
 
 /// An action's "+", or "Press a key…" while it waits for one.

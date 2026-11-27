@@ -3,11 +3,12 @@
 //! calls back into the view that draws it.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Entity, FontWeight, SharedString, Window, div,
-    prelude::*, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, ElementId, Entity, FontWeight,
+    SharedString, Window, div, prelude::*, rgb, rgba,
 };
 
 use super::{ACCENT, MUTED, TEXT};
+use crate::motion::{self, APPEAR};
 use crate::ui::text_input::TextInput;
 
 /// A small button, as on the bars and in Settings.
@@ -108,14 +109,70 @@ pub(super) fn field(label: &str, input: &Entity<TextInput>) -> AnyElement {
         .into_any_element()
 }
 
-/// A row of choices, one picked. `pick` gets the index of the one clicked.
+/// A row of choices under its title, one of them picked.
+pub(super) struct Choices<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    /// Each choice's label, and whether it's the one picked.
+    pub options: Vec<(String, bool)>,
+    /// The pick before the last one, while that change fades.
+    pub was: Option<Repicked>,
+}
+
+/// Which choice was picked before a change, and which change.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Repicked {
+    pub index: Option<usize>,
+    pub change: u64,
+}
+
+/// A row of choices; the picked one's accent fades in as the last one's
+/// fades out. `pick` gets the index of the one clicked.
 pub(super) fn chips<V: 'static>(
-    id: &str,
-    title: &str,
-    options: Vec<(String, bool)>,
+    choices: Choices,
     cx: &mut Context<V>,
     pick: impl Fn(&mut V, usize) + Clone + 'static,
 ) -> AnyElement {
+    let Choices {
+        id,
+        title,
+        options,
+        was,
+    } = choices;
+    let shown = |on: bool| if on { 1.0 } else { 0.0 };
+    let chips = options.into_iter().enumerate().map(|(i, (label, on))| {
+        let pick = pick.clone();
+        let accent = div().absolute().inset_0().rounded_md().bg(rgb(ACCENT));
+        let before = was.map(|was| (was.index == Some(i), was.change));
+        let accent = match before.filter(|(before, _)| *before != on && motion::enabled()) {
+            Some((before, change)) => accent
+                .with_animation(
+                    SharedString::from(format!("{id}-{i}-accent-{change}")),
+                    Animation::new(APPEAR.time()).with_easing(motion::ease_in_out),
+                    move |accent, t| {
+                        accent.opacity(shown(before) + (shown(on) - shown(before)) * t)
+                    },
+                )
+                .into_any_element(),
+            None => accent.opacity(shown(on)).into_any_element(),
+        };
+        div()
+            .id(SharedString::from(format!("{id}-{i}")))
+            .relative()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .text_sm()
+            .cursor_pointer()
+            .bg(rgba(0xffffff12))
+            .when(!on, |d| d.hover(|s| s.bg(rgba(0xffffff26))))
+            .child(accent)
+            .child(div().relative().child(label))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                pick(this, i);
+                cx.notify();
+            }))
+    });
     div()
         .flex()
         .flex_col()
@@ -126,30 +183,7 @@ pub(super) fn chips<V: 'static>(
                 .text_color(rgb(MUTED))
                 .child(title.to_string()),
         )
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(options.into_iter().enumerate().map(|(i, (label, on))| {
-                    let pick = pick.clone();
-                    div()
-                        .id(SharedString::from(format!("{id}-{i}")))
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .text_sm()
-                        .cursor_pointer()
-                        .bg(if on { rgb(ACCENT) } else { rgba(0xffffff12) })
-                        .when(!on, |d| d.hover(|s| s.bg(rgba(0xffffff26))))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            pick(this, i);
-                            cx.notify();
-                        }))
-                }))
-                .into_any_element(),
-        )
+        .child(div().flex().flex_wrap().gap_2().children(chips))
         .into_any_element()
 }
 
