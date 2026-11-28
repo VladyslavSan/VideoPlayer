@@ -8,7 +8,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use super::parse::Parsed;
 use super::{
-    Item, MIN_RESUME_SECONDS, Source, SubtitlePref, SubtitleTuning, TrackPrefs, WATCHED_FRACTION,
+    Item, MIN_RESUME_SECONDS, Source, SubtitlePref, SubtitleTrack, SubtitleTuning, TrackPrefs,
+    WATCHED_FRACTION,
 };
 use crate::jellyfin::Server;
 
@@ -48,7 +49,8 @@ CREATE TABLE IF NOT EXISTS servers (
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- Remembered track choices. scope: 'general' or 'show:<name>'.
--- subtitle: NULL = no choice yet, '' = off, else a language code.
+-- subtitle: NULL = no choice yet, '' = off, else a language code ('und'
+-- for a track without one); subtitle_title (added later): the track's title.
 CREATE TABLE IF NOT EXISTS track_prefs (scope TEXT PRIMARY KEY, audio TEXT, subtitle TEXT);
 -- Subtitle delay (seconds) and size (1.0 = normal) set for a show or a
 -- movie. scope: 'show:<name>' or 'item:<library key>'.
@@ -101,8 +103,24 @@ impl Db {
         conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         conn.execute_batch(SCHEMA)?;
         let db = Self { conn };
+        db.add_column("track_prefs", "subtitle_title TEXT")?;
         db.renew_thumbs()?;
         Ok(db)
+    }
+
+    /// Adds a column (`name TYPE`) to a table made by an older version;
+    /// those versions still read the table, never knowing of it.
+    fn add_column(&self, table: &str, column: &str) -> Result<()> {
+        let name = column.split_whitespace().next().unwrap_or(column);
+        let has = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+            .exists([table, name])?;
+        if !has {
+            self.conn
+                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column}"))?;
+        }
+        Ok(())
     }
 
     /// Thumbnails made by an older way of making them are made again, once
@@ -351,23 +369,25 @@ impl Db {
     }
 
     pub fn track_prefs(&self, scope: &str) -> Result<TrackPrefs> {
-        let row: Option<(Option<String>, Option<String>)> = self
+        type Row = (Option<String>, Option<String>, Option<String>);
+        let row: Option<Row> = self
             .conn
             .query_row(
-                "SELECT audio, subtitle FROM track_prefs WHERE scope = ?1",
+                "SELECT audio, subtitle, subtitle_title FROM track_prefs WHERE scope = ?1",
                 [scope],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let (audio, subtitle) = row.unwrap_or_default();
+        let (audio, subtitle, title) = row.unwrap_or_default();
         Ok(TrackPrefs {
             audio,
-            subtitle: subtitle.map(|s| {
-                if s.is_empty() {
-                    SubtitlePref::Off
-                } else {
-                    SubtitlePref::Language(s)
-                }
+            subtitle: subtitle.map(|lang| match lang.as_str() {
+                "" => SubtitlePref::Off,
+                "und" => SubtitlePref::Track(SubtitleTrack { lang: None, title }),
+                _ => SubtitlePref::Track(SubtitleTrack {
+                    lang: Some(lang),
+                    title,
+                }),
             }),
         })
     }
@@ -382,14 +402,18 @@ impl Db {
     }
 
     pub fn save_subtitle_pref(&self, scope: &str, pref: &SubtitlePref) -> Result<()> {
-        let value = match pref {
-            SubtitlePref::Off => "",
-            SubtitlePref::Language(lang) => lang.as_str(),
+        let (lang, title) = match pref {
+            SubtitlePref::Off => ("", None),
+            SubtitlePref::Track(track) => (
+                track.lang.as_deref().unwrap_or("und"),
+                track.title.as_deref(),
+            ),
         };
         self.conn.execute(
-            "INSERT INTO track_prefs (scope, subtitle) VALUES (?1, ?2)
-             ON CONFLICT(scope) DO UPDATE SET subtitle = excluded.subtitle",
-            [scope, value],
+            "INSERT INTO track_prefs (scope, subtitle, subtitle_title) VALUES (?1, ?2, ?3)
+             ON CONFLICT(scope) DO UPDATE SET
+                 subtitle = excluded.subtitle, subtitle_title = excluded.subtitle_title",
+            params![scope, lang, title],
         )?;
         Ok(())
     }
@@ -646,10 +670,10 @@ mod tests {
                 subtitle: Some(SubtitlePref::Off)
             }
         );
-        db.save_subtitle_pref("show:X", &SubtitlePref::Language("eng".into()))?;
+        db.save_subtitle_pref("show:X", &SubtitlePref::language("eng"))?;
         let prefs = db.track_prefs("show:X")?;
         assert_eq!(prefs.audio.as_deref(), Some("ukr"));
-        assert_eq!(prefs.subtitle, Some(SubtitlePref::Language("eng".into())));
+        assert_eq!(prefs.subtitle, Some(SubtitlePref::language("eng")));
         // Show choices win; gaps come from the general ones.
         db.save_audio_pref("general", "eng")?;
         db.save_subtitle_pref("general", &SubtitlePref::Off)?;
@@ -659,7 +683,43 @@ mod tests {
         }
         .or(db.track_prefs("general")?);
         assert_eq!(merged.audio.as_deref(), Some("eng"));
-        assert_eq!(merged.subtitle, Some(SubtitlePref::Language("eng".into())));
+        assert_eq!(merged.subtitle, Some(SubtitlePref::language("eng")));
+        Ok(())
+    }
+
+    #[test]
+    fn a_subtitle_track_is_remembered_by_its_title_too() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let dubtitle = SubtitlePref::Track(SubtitleTrack {
+            lang: Some("eng".into()),
+            title: Some("Dubtitle".into()),
+        });
+        db.save_subtitle_pref("show:X", &dubtitle)?;
+        assert_eq!(db.track_prefs("show:X")?.subtitle, Some(dubtitle));
+        let nameless = SubtitlePref::Track(SubtitleTrack {
+            lang: None,
+            title: Some("Signs".into()),
+        });
+        db.save_subtitle_pref("show:X", &nameless)?;
+        assert_eq!(db.track_prefs("show:X")?.subtitle, Some(nameless));
+        // Turning them off forgets the title too.
+        db.save_subtitle_pref("show:X", &SubtitlePref::Off)?;
+        assert_eq!(db.track_prefs("show:X")?.subtitle, Some(SubtitlePref::Off));
+        Ok(())
+    }
+
+    #[test]
+    fn a_track_prefs_table_from_before_titles_gets_the_column() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE track_prefs (scope TEXT PRIMARY KEY, audio TEXT, subtitle TEXT);
+             INSERT INTO track_prefs VALUES ('show:X', 'jpn', 'eng');",
+        )?;
+        let db = Db::init(conn)?;
+        let prefs = db.track_prefs("show:X")?;
+        assert_eq!(prefs.subtitle, Some(SubtitlePref::language("eng")));
+        // Opening it again leaves it be.
+        db.add_column("track_prefs", "subtitle_title TEXT")?;
         Ok(())
     }
 

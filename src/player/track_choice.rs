@@ -138,8 +138,8 @@ impl Tracks {
         self.list.is_empty() || (panel_open && self.read_at.elapsed() >= TRACKS_REFRESH)
     }
 
-    /// Selects the remembered languages, if the file has them. A subtitle
-    /// language that isn't there yet may still arrive as an external file.
+    /// Selects the remembered tracks, if the file has them. Subtitles not
+    /// there yet may still arrive as an external file.
     fn apply_prefs(&mut self, video: &VideoSurface) {
         let mut changed = false;
         if !self.audio_settled {
@@ -174,14 +174,18 @@ impl Tracks {
         Some(language)
     }
 
-    /// The viewer's subtitle pick (`None`: off). Returns what to remember.
+    /// The viewer's subtitle pick (`None`: off). Returns what to remember:
+    /// the track's language and title, to tell it from others alike.
     fn pick_subtitle(&mut self, video: &VideoSurface, id: Option<i64>) -> Option<SubtitlePref> {
         video.select_subtitle(id);
         self.subtitle_settled = true;
         self.read(video);
         let pref = match id {
             None => SubtitlePref::Off,
-            Some(id) => SubtitlePref::Language(self.language_of(id)?),
+            Some(id) => {
+                let track = self.list.iter().find(|t| t.id == id)?;
+                SubtitlePref::Track(tracks::remembered(track))
+            }
         };
         self.prefs.subtitle = Some(pref.clone());
         Some(pref)

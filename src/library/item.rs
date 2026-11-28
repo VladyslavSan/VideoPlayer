@@ -11,7 +11,8 @@ pub const MIN_RESUME_SECONDS: f64 = 10.0;
 /// default too, so local and server state agree).
 pub const WATCHED_FRACTION: f64 = 0.9;
 
-/// Remembered audio and subtitle choices, as language codes.
+/// Remembered audio and subtitle choices: the audio's language, and which
+/// subtitles.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrackPrefs {
     pub audio: Option<String>,
@@ -21,7 +22,28 @@ pub struct TrackPrefs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubtitlePref {
     Off,
-    Language(String),
+    Track(SubtitleTrack),
+}
+
+/// A subtitle track, told apart from others of its language by its title
+/// ("Dubtitle", "SDH"), so the next episode gets the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubtitleTrack {
+    /// Language code; None for a track without one.
+    pub lang: Option<String>,
+    /// None for a track with no title of its own.
+    pub title: Option<String>,
+}
+
+impl SubtitlePref {
+    /// Subtitles in `lang`, whichever untitled track has it.
+    #[cfg(test)]
+    pub fn language(lang: &str) -> Self {
+        Self::Track(SubtitleTrack {
+            lang: Some(lang.to_string()),
+            title: None,
+        })
+    }
 }
 
 impl TrackPrefs {

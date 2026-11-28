@@ -29,8 +29,8 @@ use crate::secrets;
 pub use catalog::Catalog;
 pub use db::Db;
 pub use item::{
-    Item, MIN_RESUME_SECONDS, Section, Source, SubtitlePref, SubtitleTuning, TrackPrefs,
-    WATCHED_FRACTION, next_up,
+    Item, MIN_RESUME_SECONDS, Section, Source, SubtitlePref, SubtitleTrack, SubtitleTuning,
+    TrackPrefs, WATCHED_FRACTION, next_up,
 };
 pub use outbox::Change;
 pub use profile::{Paths, Profile};
