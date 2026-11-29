@@ -29,7 +29,7 @@ use crate::secrets;
 pub use catalog::Catalog;
 pub use db::Db;
 pub use item::{
-    Item, MIN_RESUME_SECONDS, Section, Source, SubtitlePref, SubtitleTrack, SubtitleTuning,
+    ChosenTrack, Item, MIN_RESUME_SECONDS, Section, Source, SubtitlePref, SubtitleTuning,
     TrackPrefs, WATCHED_FRACTION, next_up,
 };
 pub use outbox::Change;

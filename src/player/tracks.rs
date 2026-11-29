@@ -1,7 +1,7 @@
 //! Human-readable names for audio and subtitle tracks, and picking tracks
-//! by remembered language (and, for subtitles, title).
+//! by remembered language and title.
 
-use crate::library::{SubtitlePref, SubtitleTrack};
+use crate::library::{ChosenTrack, SubtitlePref};
 use crate::video::{Track, TrackKind};
 
 /// Whether two language codes mean the same language: files mix ISO 639-1
@@ -13,18 +13,21 @@ pub fn same_language(a: &str, b: &str) -> bool {
     }
 }
 
-/// The audio track to use for a preferred language.
-pub fn pick_audio(tracks: &[Track], lang: &str) -> Option<i64> {
-    tracks
-        .iter()
-        .filter(|t| t.kind == TrackKind::Audio)
-        .find(|t| t.lang.as_deref().is_some_and(|l| same_language(l, lang)))
-        .map(|t| t.id)
+/// The audio track most like a remembered one: its language, then its
+/// title (an untitled one if it had none).
+pub fn pick_audio(tracks: &[Track], wanted: &ChosenTrack) -> Option<i64> {
+    pick(tracks, TrackKind::Audio, wanted)
 }
 
-/// The subtitle track most like a remembered one: its language, then its
-/// title (an untitled one if it had none), full rather than forced-only.
-pub fn pick_subtitle(tracks: &[Track], wanted: &SubtitleTrack) -> Option<i64> {
+/// The subtitle track most like a remembered one, full rather than
+/// forced-only when both match.
+pub fn pick_subtitle(tracks: &[Track], wanted: &ChosenTrack) -> Option<i64> {
+    pick(tracks, TrackKind::Subtitle, wanted)
+}
+
+/// The track of `kind` in the remembered one's language, with its title
+/// if one has it: otherwise the first, full rather than forced-only.
+fn pick(tracks: &[Track], kind: TrackKind, wanted: &ChosenTrack) -> Option<i64> {
     let lang = known_language(wanted.lang.as_deref());
     let title = wanted.title.as_deref().map(str::trim);
     let same_title = |track: &Track| match (own_title(track), title) {
@@ -33,7 +36,7 @@ pub fn pick_subtitle(tracks: &[Track], wanted: &SubtitleTrack) -> Option<i64> {
     };
     tracks
         .iter()
-        .filter(|t| t.kind == TrackKind::Subtitle)
+        .filter(|t| t.kind == kind)
         .filter(|t| match (known_language(t.lang.as_deref()), lang) {
             (Some(a), Some(b)) => same_language(a, b),
             (a, b) => a.is_none() && b.is_none(),
@@ -42,9 +45,9 @@ pub fn pick_subtitle(tracks: &[Track], wanted: &SubtitleTrack) -> Option<i64> {
         .map(|t| t.id)
 }
 
-/// A subtitle track as remembered, to find it in the next episode.
-pub fn remembered(track: &Track) -> SubtitleTrack {
-    SubtitleTrack {
+/// A track as remembered, to find it in the next episode.
+pub fn remembered(track: &Track) -> ChosenTrack {
+    ChosenTrack {
         lang: known_language(track.lang.as_deref()).map(str::to_string),
         title: own_title(track).map(str::to_string),
     }
@@ -70,9 +73,9 @@ fn own_title(track: &Track) -> Option<&str> {
     })
 }
 
-/// The audio track to switch to for a remembered language: None when the
-/// file lacks it, or it's the one playing already.
-pub fn audio_to_select(tracks: &[Track], wanted: Option<&str>) -> Option<i64> {
+/// The audio track to switch to for a remembered one: None when the file
+/// lacks its language, or it's the one playing already.
+pub fn audio_to_select(tracks: &[Track], wanted: Option<&ChosenTrack>) -> Option<i64> {
     let id = pick_audio(tracks, wanted?)?;
     let playing = tracks.iter().any(|t| t.id == id && t.selected);
     (!playing).then_some(id)
@@ -315,12 +318,9 @@ mod tests {
             with(TrackKind::Subtitle, 4, "ukr", false),
             with(TrackKind::Subtitle, 5, "eng", false),
         ];
-        assert_eq!(pick_audio(&tracks, "uk"), Some(2));
-        assert_eq!(pick_audio(&tracks, "fr"), None);
-        let language = |lang: &str| SubtitleTrack {
-            lang: Some(lang.into()),
-            title: None,
-        };
+        let language = ChosenTrack::language;
+        assert_eq!(pick_audio(&tracks, &language("uk")), Some(2));
+        assert_eq!(pick_audio(&tracks, &language("fr")), None);
         // Full Ukrainian subtitles beat the forced-only track.
         assert_eq!(pick_subtitle(&tracks, &language("ukr")), Some(4));
         assert_eq!(pick_subtitle(&tracks, &language("en")), Some(5));
@@ -370,7 +370,7 @@ mod tests {
             titled(1, Some("ukr"), None),
             titled(2, Some("eng"), Some("Full")),
         ];
-        let wanted = SubtitleTrack {
+        let wanted = ChosenTrack {
             lang: Some("eng".into()),
             title: Some("Dubtitle".into()),
         };
@@ -471,10 +471,33 @@ mod tests {
             with(TrackKind::Audio, 2, "eng", false),
         ];
         tracks[0].selected = true;
-        assert_eq!(audio_to_select(&tracks, Some("en")), Some(2));
-        assert_eq!(audio_to_select(&tracks, Some("ja")), None);
-        assert_eq!(audio_to_select(&tracks, Some("fr")), None);
+        let language = ChosenTrack::language;
+        assert_eq!(audio_to_select(&tracks, Some(&language("en"))), Some(2));
+        assert_eq!(audio_to_select(&tracks, Some(&language("ja"))), None);
+        assert_eq!(audio_to_select(&tracks, Some(&language("fr"))), None);
         assert_eq!(audio_to_select(&tracks, None), None);
+    }
+
+    #[test]
+    fn a_remembered_dub_is_found_by_its_title() {
+        // Frieren: five Ukrainian dubs, then the Japanese original.
+        let dub = |id, title| Track {
+            title: Some(title),
+            ..with(TrackKind::Audio, id, "ukr", false)
+        };
+        let mut tracks = vec![
+            dub(1, "InariDuB".into()),
+            dub(2, "Amanogawa".into()),
+            dub(3, "FanVoxUA".into()),
+            with(TrackKind::Audio, 4, "jpn", false),
+        ];
+        tracks[0].selected = true;
+        let picked = remembered(&tracks[2]);
+        assert_eq!(picked.title.as_deref(), Some("FanVoxUA"));
+        assert_eq!(audio_to_select(&tracks, Some(&picked)), Some(3));
+        // Remembered before titles were: the first Ukrainian one, playing.
+        let language = ChosenTrack::language("uk");
+        assert_eq!(audio_to_select(&tracks, Some(&language)), None);
     }
 
     #[test]

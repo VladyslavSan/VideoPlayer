@@ -464,9 +464,9 @@ impl NowPlaying {
             PlayerEvent::SoundChosen { on, profile } => {
                 self.preferences().sound_chosen(*on, *profile)
             }
-            PlayerEvent::AudioChosen(language) => {
+            PlayerEvent::AudioChosen(track) => {
                 for scope in self.pref_scopes() {
-                    if let Err(e) = self.profile.db.save_audio_pref(&scope, language) {
+                    if let Err(e) = self.profile.db.save_audio_pref(&scope, track) {
                         eprintln!("[library] saving audio choice: {e}");
                     }
                 }

@@ -33,7 +33,7 @@ use anyhow::Result;
 use gpui::{Context, EventEmitter, SharedString, Subscription, Task, Window};
 
 use crate::jellyfin::Quality;
-use crate::library::{SubtitlePref, SubtitleTuning, TrackPrefs, WATCHED_FRACTION};
+use crate::library::{ChosenTrack, SubtitlePref, SubtitleTuning, TrackPrefs, WATCHED_FRACTION};
 use crate::media_session::{MediaSession, NowPlaying};
 use crate::video::{ExternalSubtitle, Segment, SoundProfile, VideoSurface};
 use activity::Activity;
@@ -69,8 +69,8 @@ pub enum PlayerEvent {
     Exit,
     /// Switch to another item (an episode of the same show), by library key.
     Play(String),
-    /// The viewer picked an audio track in this language, to remember.
-    AudioChosen(String),
+    /// The viewer picked an audio track, to remember.
+    AudioChosen(ChosenTrack),
     /// The viewer picked subtitles (or turned them off), to remember.
     SubtitleChosen(SubtitlePref),
     /// The viewer changed the subtitle delay or size, to remember.

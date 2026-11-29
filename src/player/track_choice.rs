@@ -12,7 +12,7 @@ use super::sound::{QualityChoice, Sound};
 use super::tracks::{self, Choice, SubtitlePlan};
 use super::{Player, PlayerEvent, view};
 use crate::jellyfin::Quality;
-use crate::library::{SubtitlePref, SubtitleTuning, TrackPrefs};
+use crate::library::{ChosenTrack, SubtitlePref, SubtitleTuning, TrackPrefs};
 use crate::video::{ExternalSubtitle, Track, TrackKind, VideoSurface};
 
 /// How often the track list is re-read while the track panel is open.
@@ -143,7 +143,7 @@ impl Tracks {
     fn apply_prefs(&mut self, video: &VideoSurface) {
         let mut changed = false;
         if !self.audio_settled {
-            if let Some(id) = tracks::audio_to_select(&self.list, self.prefs.audio.as_deref()) {
+            if let Some(id) = tracks::audio_to_select(&self.list, self.prefs.audio.as_ref()) {
                 video.select_audio(id);
                 changed = true;
             }
@@ -164,14 +164,15 @@ impl Tracks {
         }
     }
 
-    /// The viewer's audio pick. Returns its language, to remember.
-    fn pick_audio(&mut self, video: &VideoSurface, id: i64) -> Option<String> {
+    /// The viewer's audio pick. Returns what to remember: its language and
+    /// title, to tell it from other dubs in that language.
+    fn pick_audio(&mut self, video: &VideoSurface, id: i64) -> Option<ChosenTrack> {
         video.select_audio(id);
         self.audio_settled = true;
         self.read(video);
-        let language = self.language_of(id)?;
-        self.prefs.audio = Some(language.clone());
-        Some(language)
+        let track = tracks::remembered(self.list.iter().find(|t| t.id == id)?);
+        self.prefs.audio = Some(track.clone());
+        Some(track)
     }
 
     /// The viewer's subtitle pick (`None`: off). Returns what to remember:
@@ -189,10 +190,6 @@ impl Tracks {
         };
         self.prefs.subtitle = Some(pref.clone());
         Some(pref)
-    }
-
-    fn language_of(&self, id: i64) -> Option<String> {
-        self.list.iter().find(|t| t.id == id)?.lang.clone()
     }
 
     /// The note about saved subtitle tuning, the first time it's asked for.
@@ -231,8 +228,8 @@ impl Player {
 
     /// The viewer's pick; remembered for next time.
     pub(super) fn select_audio(&mut self, id: i64, cx: &mut Context<Self>) {
-        if let Some(language) = self.tracks.pick_audio(&self.video, id) {
-            cx.emit(PlayerEvent::AudioChosen(language));
+        if let Some(track) = self.tracks.pick_audio(&self.video, id) {
+            cx.emit(PlayerEvent::AudioChosen(track));
         }
     }
 
