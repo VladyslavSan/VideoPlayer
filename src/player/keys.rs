@@ -51,10 +51,19 @@ impl Player {
         for action in self.input.controls.actions_for(&key) {
             match self.run(action, window, cx) {
                 Ran::No => continue,
-                Ran::Yes => return self.poke(cx),
+                Ran::Yes => return self.after_key(action, cx),
                 Ran::Left => return,
             }
         }
+    }
+
+    /// A key did `action`: the controls show (or stay), unless they're
+    /// hidden and it's one that leaves them so.
+    fn after_key(&mut self, action: Action, cx: &mut Context<Self>) {
+        if action.keeps_controls_hidden() && !self.controls_visible() {
+            return cx.notify();
+        }
+        self.poke(cx);
     }
 
     /// Escape closes the innermost thing open: a menu, a panel, fullscreen,
@@ -79,8 +88,8 @@ impl Player {
             Action::Skip if self.skip_target().is_some() => self.skip_segment(),
             Action::Skip => return Ran::No,
             Action::PlayPause => self.toggle_pause(),
-            Action::Back => self.skip(-self.input.controls.back_seconds),
-            Action::Forward => self.skip(self.input.controls.forward_seconds),
+            Action::Back => self.skip_by_key(-self.input.controls.back_seconds),
+            Action::Forward => self.skip_by_key(self.input.controls.forward_seconds),
             Action::PreviousMark => return Ran::when(self.jump_to_mark(Direction::Back)),
             Action::NextMark => return Ran::when(self.jump_to_mark(Direction::Forward)),
             Action::VolumeUp => self.step_volume(self.input.controls.volume_step),

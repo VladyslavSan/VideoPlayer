@@ -40,6 +40,15 @@ pub enum Action {
 }
 
 impl Action {
+    /// Whether the controls stay hidden for it: the arrows' seeking and
+    /// volume, which say what they did in a note instead.
+    pub fn keeps_controls_hidden(self) -> bool {
+        matches!(
+            self,
+            Action::Back | Action::Forward | Action::VolumeUp | Action::VolumeDown
+        )
+    }
+
     /// In the order keys are tried: the skip first, since it only applies
     /// while offered.
     pub const ALL: [Action; 22] = [

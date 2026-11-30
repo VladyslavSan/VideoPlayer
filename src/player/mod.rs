@@ -124,6 +124,8 @@ pub struct Player {
     /// Everything that fades in and out (see `view`'s `render`).
     fades: Fades,
     activity: Activity,
+    /// Where the last seek by a key went, for the next to go on from.
+    key_seek: actions::KeySeek,
     stream: Stream,
     reporting: Reporting,
     _kept_alive: KeptAlive,
@@ -213,6 +215,7 @@ impl Player {
             messages: Messages::new(),
             fades: Fades::new(),
             activity: Activity::new(),
+            key_seek: actions::KeySeek::None,
             stream: Stream::new(),
             reporting: Reporting::new(media),
             _kept_alive: KeptAlive {

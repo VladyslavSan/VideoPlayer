@@ -1,11 +1,36 @@
 //! What the player's buttons and keys do: pausing, seeking, volume, speed,
 //! panels, skipping a marked part and moving between marks and episodes.
 
+use std::time::{Duration, Instant};
+
 use gpui::Context;
 
 use super::markers::{Direction, SkipTarget};
 use super::panels::Panel;
 use super::{Player, format_time, view};
+
+/// Key presses this close together seek on from where the last one went,
+/// as the video may not have got there yet.
+const KEY_SEEK_RUN: Duration = Duration::from_secs(1);
+
+/// Where the last seek by a key went, and when.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) enum KeySeek {
+    #[default]
+    None,
+    To(f64, Instant),
+}
+
+impl KeySeek {
+    /// Where a seek by a key goes on from: the last one's target if it was
+    /// a moment ago, else the video's `position`.
+    fn target(self, position: f64, now: Instant) -> f64 {
+        match self {
+            KeySeek::To(to, at) if now.duration_since(at) < KEY_SEEK_RUN => to,
+            _ => position,
+        }
+    }
+}
 
 /// The speeds the speed keys and buttons step through.
 const SPEEDS: [f64; 7] = [0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0];
@@ -35,6 +60,24 @@ impl Player {
 
     pub(super) fn skip(&mut self, seconds: f64) {
         self.video.seek_by(seconds);
+    }
+
+    /// Seeks by `seconds` for a key. With the controls hidden, a note says
+    /// where to, as the seek bar isn't there to show it.
+    pub(super) fn skip_by_key(&mut self, seconds: f64) {
+        let hidden = !self.controls_visible();
+        let now = Instant::now();
+        let to = self.key_seek.target(self.status.position, now) + seconds;
+        let to = match self.status.duration {
+            duration if duration > 0.0 => to.clamp(0.0, duration),
+            _ => to.max(0.0),
+        };
+        self.key_seek = KeySeek::To(to, now);
+        self.skip(seconds);
+        if hidden {
+            let total = format_time(self.status.duration);
+            self.toast(format!("{} / {total}", format_time(to)));
+        }
     }
 
     pub(super) fn set_volume(&mut self, volume: f64) {
@@ -136,5 +179,15 @@ mod tests {
     fn an_odd_speed_steps_from_normal() {
         assert_eq!(next_speed(1.1, 1), 1.25);
         assert_eq!(next_speed(3.0, -1), 0.75);
+    }
+
+    #[test]
+    fn quick_key_seeks_go_on_from_the_last_one() {
+        let now = Instant::now();
+        assert_eq!(KeySeek::None.target(100.0, now), 100.0);
+        let last = KeySeek::To(130.0, now);
+        assert_eq!(last.target(100.0, now + Duration::from_millis(300)), 130.0);
+        // A while later, the video has got there (or somewhere else).
+        assert_eq!(last.target(140.0, now + Duration::from_secs(2)), 140.0);
     }
 }
