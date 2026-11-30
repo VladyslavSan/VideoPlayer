@@ -1,5 +1,6 @@
 //! What keeps the controls on screen: recent mouse or key activity, the mouse
-//! resting on the bar, and how far the mouse must move to bring them back.
+//! resting on the bar, and how far the mouse must move to bring them back;
+//! and whether a press on the video is a click or the start of a drag.
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,9 @@ const CONTROLS_TIMEOUT: Duration = Duration::from_millis(2500);
 /// `REVEAL_WINDOW` to bring them back, so small nudges don't.
 const REVEAL_DISTANCE: f32 = 40.0;
 const REVEAL_WINDOW: Duration = Duration::from_millis(500);
+/// A press on the video that moves this far is a drag of the window, not a
+/// click.
+const DRAG_START: f32 = 5.0;
 
 /// Where and when the mouse started moving while the controls were hidden.
 #[derive(Debug, Clone, Copy)]
@@ -25,6 +29,8 @@ pub(super) struct Activity {
     /// The controls come back once the mouse has moved far enough from here.
     reveal_from: Option<RevealStart>,
     bar_hovered: bool,
+    /// Where the left button went down on the video, till a click or drag.
+    pressed_at: Option<Point<Pixels>>,
 }
 
 impl Activity {
@@ -33,7 +39,35 @@ impl Activity {
             last: Instant::now(),
             reveal_from: None,
             bar_hovered: false,
+            pressed_at: None,
         }
+    }
+
+    /// The left button went down on the video, at `position`.
+    pub(super) fn press(&mut self, position: Point<Pixels>) {
+        self.pressed_at = Some(position);
+    }
+
+    /// The button came up: whether that made a click (not a drag).
+    pub(super) fn release(&mut self) -> bool {
+        self.pressed_at.take().is_some()
+    }
+
+    /// Whether a move to `position`, the button held, starts a drag of the
+    /// window: once, when it has gone far enough from the press.
+    pub(super) fn starts_drag(&mut self, position: Point<Pixels>) -> bool {
+        let Some(from) = self.pressed_at else {
+            return false;
+        };
+        let (dx, dy) = (
+            f32::from(position.x - from.x),
+            f32::from(position.y - from.y),
+        );
+        let far = dx.hypot(dy) >= DRAG_START;
+        if far {
+            self.pressed_at = None;
+        }
+        far
     }
 
     /// The viewer did something: the controls stay a while longer.
@@ -124,6 +158,21 @@ mod tests {
         assert!(!activity.reveals(at(100.0, 100.0), now));
         assert!(!activity.reveals(at(130.0, 100.0), now + Duration::from_millis(600)));
         assert!(!activity.reveals(at(160.0, 100.0), now + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn a_press_that_moves_drags_and_one_that_does_not_clicks() {
+        let mut activity = Activity::new();
+        activity.press(at(100.0, 100.0));
+        assert!(!activity.starts_drag(at(102.0, 101.0)));
+        assert!(activity.release());
+        // Nothing was pressed since.
+        assert!(!activity.release());
+        activity.press(at(100.0, 100.0));
+        assert!(activity.starts_drag(at(104.0, 104.0)));
+        // Once only, and its release isn't a click.
+        assert!(!activity.starts_drag(at(150.0, 150.0)));
+        assert!(!activity.release());
     }
 
     #[test]

@@ -94,6 +94,30 @@ fn glyph_shown(glyph: Icon) -> AnyElement {
         .into_any_element()
 }
 
+/// Moves the window with the mouse, its left button held, as a title bar
+/// would (on Windows; the Mac's title bar does it there).
+pub fn drag_window(window: &Window) {
+    #[cfg(windows)]
+    if let Some(hwnd) = crate::test_window::handle(window) {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_SYSCOMMAND};
+        /// `SC_MOVE` by the mouse, held down already.
+        const SC_DRAGMOVE: usize = 0xF012;
+        // Posted, so Windows' move runs after GPUI has handled this event.
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_SYSCOMMAND,
+                WPARAM(SC_DRAGMOVE),
+                LPARAM(0),
+            );
+        }
+    }
+    let _ = window;
+}
+
 /// The window is dragged by this, laid under a bar's (occluding) controls;
 /// its top edge is left for resizing unless the window is maximized.
 pub fn drag_area(window: &Window) -> Option<Div> {
