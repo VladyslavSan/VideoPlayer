@@ -18,6 +18,7 @@ use super::fade::UpNextShown;
 use super::messages::Holdup;
 use super::panels::Panel;
 use crate::motion;
+use crate::ui::window_controls::drag_area;
 
 const TEXT: u32 = 0xf4f5f7;
 const MUTED: u32 = 0x9aa3b2;
@@ -35,6 +36,9 @@ pub const BAR_CLEARANCE: f32 = BAR_BOTTOM + BAR_HEIGHT + 16.0;
 const SLIDER_HEIGHT: f32 = 28.0;
 /// Where toasts sit, from the top of the window.
 const TOAST_TOP: f32 = 84.0;
+/// The strip along the top the window is dragged by, while the controls
+/// show: as tall as the title's row.
+const DRAG_STRIP: f32 = 64.0;
 /// The notice sits this far above the window's middle.
 const NOTICE_RISE: f32 = 20.0;
 
@@ -147,14 +151,25 @@ impl Player {
             || self.panels.switching(motion::OVERLAY.time())
     }
 
-    /// The title and the control bar, while they're on screen.
+    /// The title (with the window's buttons) and the control bar, while
+    /// they're on screen, and the strip the window is dragged by.
     fn controls_layer(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.fades.controls.on_screen().then(|| {
+            let drag = drag_area(window).map(|area| {
+                let strip = div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(DRAG_STRIP));
+                strip.child(area)
+            });
             div()
                 .absolute()
                 .inset_0()
                 .opacity(self.fades.controls.value())
-                .child(self.top_bar(cx))
+                .children(drag)
+                .child(self.top_bar(window, cx))
                 .child(self.bottom(window, cx))
                 .into_any_element()
         })

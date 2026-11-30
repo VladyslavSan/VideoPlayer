@@ -580,7 +580,7 @@ impl Render for Shell {
             .child(main)
             // Last, so it's drawn over the page.
             .children(self.frost(cx))
-            .child(self.header(cx))
+            .child(self.header(window, cx))
             .children(card_menu)
             .into_any_element()
     }

@@ -41,6 +41,10 @@ icons! {
     Subtitles => "subtitles.svg",
     Volume => "volume.svg",
     VolumeMuted => "volume-muted.svg",
+    WindowClose => "window-close.svg",
+    WindowMaximize => "window-maximize.svg",
+    WindowMinimize => "window-minimize.svg",
+    WindowRestore => "window-restore.svg",
 }
 
 /// An icon element; size it and set its color with `text_color`.

@@ -1,13 +1,15 @@
 //! The bar at the top of the library's pages: the search field or a way
-//! back, the library's status, Refresh and Settings. It floats over the
-//! page, which scrolls on underneath it, blurred (frosted) or fading out.
+//! back, the library's status, Refresh and Settings, and on Windows the
+//! window's buttons; the window is dragged by it. It floats over the page,
+//! which scrolls on underneath it, blurred (frosted) or fading out.
 
 use gpui::{
-    AnyElement, Bounds, Context, Div, FontWeight, SharedString, div, point, prelude::*, px, rgb,
-    rgba,
+    AnyElement, Bounds, Context, Div, FontWeight, SharedString, Window, div, point, prelude::*, px,
+    rgb, rgba,
 };
 
 use super::{BG, ERROR, Grid, MUTED, Screen, Shell, browse, widgets};
+use crate::ui::window_controls::{Backdrop, drag_area, window_controls};
 
 /// The bar at the top (search, Refresh, Settings). It floats over the page,
 /// which scrolls on underneath it, seen through the bar.
@@ -56,13 +58,14 @@ fn bar_fade(start: f32, from: f32, to: f32) -> gpui::Background {
     )
 }
 
-/// A control on the see-through bar, on a solid backing of the page's
-/// colour so it looks the same whatever passes underneath.
+/// A control on the see-through bar, on a solid backing so it looks the
+/// same whatever passes underneath; a click on it isn't a window drag.
 fn solid(control: AnyElement) -> AnyElement {
     div()
         .flex_none()
         .rounded_md()
         .bg(rgb(BG))
+        .occlude()
         .child(control)
         .into_any_element()
 }
@@ -155,8 +158,8 @@ impl Shell {
     }
 
     /// The bar at the top: the search field or a way back, then the
-    /// library's status and the buttons.
-    pub(super) fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// library's status and the buttons, and the window's own.
+    pub(super) fn header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         // On a library grid the sort bar carries the fade on below.
         let sort_bar_below = self.sort_bar_below(cx);
         let fades_to = if sort_bar_below {
@@ -182,8 +185,10 @@ impl Shell {
             .justify_between()
             .gap_4()
             .px_8()
+            .children(drag_area(window))
             .child(div().flex_none().child(self.header_title(cx)))
             .child(self.header_status(cx))
+            .children(window_controls(window, Backdrop::Bar))
             .into_any_element()
     }
 

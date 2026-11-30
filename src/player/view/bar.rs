@@ -10,6 +10,7 @@ use super::{BAR_HEIGHT, MUTED, SLIDER_HEIGHT, TEXT, format_speed};
 use crate::player::panels::Panel;
 use crate::player::{Player, format_time};
 use crate::ui::icons::Icon;
+use crate::ui::window_controls::{Backdrop, window_controls};
 
 /// Room the speed chip ("1.75×") takes in the control bar.
 const SPEED_CHIP_WIDTH: f32 = 60.0;
@@ -55,8 +56,9 @@ impl Player {
             .into_any_element()
     }
 
-    /// The back button and the title, along the top.
-    pub(super) fn top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The back button and the title along the top, and at its right end
+    /// the window's buttons.
+    pub(super) fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let back = self.icon_button("back", Icon::Back, 22.0, cx, |this, _, cx| this.exit(cx));
         div()
             .absolute()
@@ -66,7 +68,8 @@ impl Player {
             .flex()
             .items_center()
             .gap_3()
-            .child(chip().child(back))
+            // A click on Back isn't a drag of the window.
+            .child(chip().occlude().child(back))
             .child(
                 chip()
                     .px_4()
@@ -87,6 +90,8 @@ impl Player {
                             .map(|s| div().text_sm().text_color(rgb(MUTED)).child(s)),
                     ),
             )
+            .child(div().flex_1())
+            .children(window_controls(window, Backdrop::Video))
             .into_any_element()
     }
 
