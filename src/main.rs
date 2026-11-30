@@ -22,8 +22,8 @@ mod ui;
 mod video;
 
 use gpui::{
-    App, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, prelude::*, px, size,
+    App, Application, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowOptions, actions,
+    prelude::*,
 };
 use library::Paths;
 use shell::Shell;
@@ -59,10 +59,10 @@ fn main() {
                 })
                 .detach();
             }
-            let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+            let place = shell::WindowPlace::open(&paths);
             let testing = test_window::enabled();
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(place.bounds(cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Video Player".into()),
                     ..Default::default()
@@ -75,7 +75,7 @@ fn main() {
             let handle = cx
                 .open_window(options, |window, cx| {
                     cx.new(|cx| {
-                        Shell::new(paths.clone(), source.clone(), window, cx)
+                        Shell::new(paths.clone(), source.clone(), place, window, cx)
                             .expect("failed to open the library")
                     })
                 })

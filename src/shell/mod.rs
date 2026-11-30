@@ -43,6 +43,7 @@ mod switches;
 mod test_captures;
 mod transition;
 mod widgets;
+mod window_place;
 use browse::{Grid, Scope};
 use cards::Cards;
 use header::HEADER_HEIGHT;
@@ -52,6 +53,7 @@ use playback::{NowPlaying, StartAt};
 use preferences::Preferences;
 use settings::Settings;
 use setup::{Models, Parts};
+pub use window_place::WindowPlace;
 
 const BG: u32 = 0x0b0d12;
 const TEXT: u32 = 0xf4f5f7;
@@ -120,12 +122,15 @@ pub struct Shell {
     settings: Entity<Settings>,
     /// The video that's open, if one is.
     playback: Entity<NowPlaying>,
+    /// Where the window is, saved for next time.
+    window_place: WindowPlace,
 }
 
 impl Shell {
     pub fn new(
         paths: Paths,
         source: Option<String>,
+        window_place: WindowPlace,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Self> {
@@ -180,6 +185,7 @@ impl Shell {
             downloads_page,
             settings,
             playback,
+            window_place,
         };
         shell.watch_window(window, cx);
         shell.watch_seasons(window, cx);
@@ -195,8 +201,11 @@ impl Shell {
         Ok(shell)
     }
 
-    /// Hears the window: its close button, and the viewer coming back to it.
+    /// Hears the window: its close button, the viewer coming back to it,
+    /// and its moves, to open there next time.
     fn watch_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.observe_window_bounds(window, |this, window, cx| this.window_moved(window, cx))
+            .detach();
         // Closing the window while a video is open still reports it.
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -210,6 +219,22 @@ impl Shell {
                 return;
             }
             this.library.update(cx, |library, cx| library.came_back(cx));
+        })
+        .detach();
+    }
+
+    /// Saves where the window is, once it stops moving.
+    fn window_moved(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if window_place::minimized(window) {
+            return;
+        }
+        let Some(moves) = self.window_place.moved(window.window_bounds()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(window_place::SETTLE).await;
+            this.update(cx, |this, _| this.window_place.settled(moves))
+                .ok();
         })
         .detach();
     }
