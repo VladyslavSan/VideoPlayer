@@ -1,18 +1,27 @@
-//! The window's minimize, maximize and close buttons, drawn by the app on
-//! Windows, where the window has no title bar: small round ones in a bar's
-//! row, as on a Mac. Windows itself handles their clicks (and Snap Layouts
-//! on Maximize) through GPUI's window control areas.
+//! The window has no title bar; the app's bars take its place. On Windows
+//! the app draws small round window buttons in a bar's row, whose clicks
+//! (and Snap Layouts) Windows handles through GPUI's control areas. The
+//! Mac's own buttons sit over the top left corner.
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Div, Rgba, SharedString, Window, WindowControlArea,
-    div, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, Div, Pixels, Point, Rgba, SharedString, Window,
+    WindowControlArea, div, point, prelude::*, px, rgb, rgba,
 };
 
 use super::icons::{Icon, icon};
 use crate::motion::{self, APPEAR};
 
-/// Whether the app draws the window's buttons (and has no title bar).
+/// Whether the window has no title bar, the app's bars standing in.
+pub const NO_TITLE_BAR: bool = cfg!(any(windows, target_os = "macos"));
+/// Whether the app draws the window's buttons (the Mac draws its own).
 pub const DRAWN: bool = cfg!(windows);
+/// Whether the system's buttons sit over the window's top left corner.
+const SYSTEM_BUTTONS: bool = cfg!(target_os = "macos");
+/// Where the system's buttons sit, from the window's top left corner; they
+/// stay within the title bar the system keeps under the window's content.
+const SYSTEM_BUTTONS_AT: (f32, f32) = (14.0, 12.0);
+/// Room the system's buttons take at the left of a bar, a gap included.
+const SYSTEM_BUTTONS_ROOM: f32 = 84.0;
 /// A button's diameter.
 const BUTTON: f32 = 28.0;
 const GLYPH: f32 = 9.0;
@@ -94,9 +103,26 @@ fn glyph_shown(glyph: Icon) -> AnyElement {
         .into_any_element()
 }
 
+/// Where the system's buttons go, for the window's options.
+pub fn system_buttons_at() -> Option<Point<Pixels>> {
+    let (x, y) = SYSTEM_BUTTONS_AT;
+    SYSTEM_BUTTONS.then(|| point(px(x), px(y)))
+}
+
+/// How far in from the window's left a bar along its top starts, leaving
+/// room for the system's buttons where they are (not in fullscreen).
+pub fn bar_left(window: &Window, margin: f32) -> f32 {
+    match SYSTEM_BUTTONS && !window.is_fullscreen() {
+        true => margin.max(SYSTEM_BUTTONS_ROOM),
+        false => margin,
+    }
+}
+
 /// Moves the window with the mouse, its left button held, as a title bar
-/// would (on Windows; the Mac's title bar does it there).
+/// would.
 pub fn drag_window(window: &Window) {
+    #[cfg(target_os = "macos")]
+    window.start_window_move();
     #[cfg(windows)]
     if let Some(hwnd) = crate::test_window::handle(window) {
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -118,23 +144,31 @@ pub fn drag_window(window: &Window) {
     let _ = window;
 }
 
-/// The window is dragged by this, laid under a bar's (occluding) controls;
-/// its top edge is left for resizing unless the window is maximized.
+/// The window is dragged (and double-clicked to zoom) by this, under a
+/// bar's occluding controls, its top edge left for resizing on Windows.
 pub fn drag_area(window: &Window) -> Option<Div> {
-    if !DRAWN || window.is_fullscreen() {
+    if !NO_TITLE_BAR || window.is_fullscreen() {
         return None;
     }
-    let edge = match window.is_maximized() {
-        true => 0.0,
-        false => RESIZE_EDGE,
+    let edge = match DRAWN && !window.is_maximized() {
+        true => RESIZE_EDGE,
+        false => 0.0,
     };
-    Some(
-        div()
-            .absolute()
-            .top(px(edge))
-            .left_0()
-            .right_0()
-            .bottom_0()
-            .window_control_area(WindowControlArea::Drag),
-    )
+    let area = div()
+        .absolute()
+        .top(px(edge))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .window_control_area(WindowControlArea::Drag);
+    // Windows does this itself, through the control area.
+    #[cfg(target_os = "macos")]
+    let area = area.on_mouse_down(gpui::MouseButton::Left, |event, window, cx| {
+        cx.stop_propagation();
+        match event.click_count {
+            2 => window.titlebar_double_click(),
+            _ => window.start_window_move(),
+        }
+    });
+    Some(area)
 }

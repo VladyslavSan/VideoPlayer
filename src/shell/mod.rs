@@ -554,6 +554,8 @@ impl Render for Shell {
         if let Some(player) = self.playback.read(cx).view() {
             return div().size_full().child(player.clone()).into_any_element();
         }
+        // The Mac's window buttons, which the player hides with its controls.
+        window.set_window_buttons_opacity(1.0);
         if self.screen_is_gone(cx) {
             self.navigation.open_tab(Screen::Home);
         }

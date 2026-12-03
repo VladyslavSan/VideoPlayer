@@ -1498,6 +1498,46 @@ impl PlatformWindow for MacWindow {
             .detach()
     }
 
+    fn start_window_move(&self) {
+        let this = self.0.lock();
+        let window = this.native_window;
+        unsafe {
+            let app = NSApplication::sharedApplication(nil);
+            let event: id = msg_send![app, currentEvent];
+            if event.is_null() {
+                return;
+            }
+            // Kept until the drag starts: later, as AppKit may run its own
+            // loop for it, outside the handling of this event.
+            let event: id = msg_send![event, retain];
+            this.executor
+                .spawn(async move {
+                    let _: () = msg_send![window, performWindowDragWithEvent: event];
+                    let _: () = msg_send![event, release];
+                })
+                .detach();
+        }
+    }
+
+    fn set_window_buttons_opacity(&self, opacity: f32) {
+        let this = self.0.lock();
+        let buttons = [
+            NSWindowButton::NSWindowCloseButton,
+            NSWindowButton::NSWindowMiniaturizeButton,
+            NSWindowButton::NSWindowZoomButton,
+        ];
+        unsafe {
+            for kind in buttons {
+                let button: id = msg_send![this.native_window, standardWindowButton: kind];
+                if button.is_null() {
+                    continue;
+                }
+                let _: () = msg_send![button, setAlphaValue: opacity.clamp(0.0, 1.0) as f64];
+                let _: () = msg_send![button, setHidden: (opacity <= 0.0).to_objc()];
+            }
+        }
+    }
+
     fn titlebar_double_click(&self) {
         let this = self.0.lock();
         let window = this.native_window;

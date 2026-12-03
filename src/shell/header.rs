@@ -1,6 +1,6 @@
 //! The bar at the top of the library's pages: the search field or a way
-//! back, the library's status, Refresh and Settings, and on Windows the
-//! window's buttons; the window is dragged by it. It floats over the page,
+//! back, the library's status, Refresh and Settings, and the window's
+//! buttons; the window is dragged by it. It floats over the page,
 //! which scrolls on underneath it, blurred (frosted) or fading out.
 
 use gpui::{
@@ -9,11 +9,13 @@ use gpui::{
 };
 
 use super::{BG, ERROR, Grid, MUTED, Screen, Shell, browse, widgets};
-use crate::ui::window_controls::{Backdrop, drag_area, window_controls};
+use crate::ui::window_controls::{Backdrop, bar_left, drag_area, window_controls};
 
 /// The bar at the top (search, Refresh, Settings). It floats over the page,
 /// which scrolls on underneath it, seen through the bar.
 pub(super) const HEADER_HEIGHT: f32 = 80.0;
+/// The space at either end of the header.
+const HEADER_MARGIN: f32 = 32.0;
 /// The bar is near solid at the top and fades out to nothing at its
 /// bottom edge (or at the sort bar's, on a library grid).
 const BAR_TOP_OPACITY: f32 = 0.97;
@@ -184,7 +186,8 @@ impl Shell {
             .items_center()
             .justify_between()
             .gap_4()
-            .px_8()
+            .pl(px(bar_left(window, HEADER_MARGIN)))
+            .pr(px(HEADER_MARGIN))
             .children(drag_area(window))
             .child(div().flex_none().child(self.header_title(cx)))
             .child(self.header_status(cx))

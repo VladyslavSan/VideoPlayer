@@ -142,6 +142,8 @@ impl Player {
         self.fades.video.set(self.stream.video_shown());
         // Subtitles move out of the bar's way as it fades in.
         self.place_subtitles(window, self.fades.controls.value());
+        // The Mac's own window buttons come and go with the controls.
+        window.set_window_buttons_opacity(self.fades.controls.value());
     }
 
     /// Whether anything is still on its way in or out, to keep drawing.

@@ -10,8 +10,10 @@ use super::{BAR_HEIGHT, MUTED, SLIDER_HEIGHT, TEXT, format_speed};
 use crate::player::panels::Panel;
 use crate::player::{Player, format_time};
 use crate::ui::icons::Icon;
-use crate::ui::window_controls::{Backdrop, window_controls};
+use crate::ui::window_controls::{Backdrop, bar_left, window_controls};
 
+/// The space around the title's row.
+const TOP_MARGIN: f32 = 20.0;
 /// Room the speed chip ("1.75×") takes in the control bar.
 const SPEED_CHIP_WIDTH: f32 = 60.0;
 /// The sliders' unfilled track.
@@ -62,9 +64,9 @@ impl Player {
         let back = self.icon_button("back", Icon::Back, 22.0, cx, |this, _, cx| this.exit(cx));
         div()
             .absolute()
-            .top_5()
-            .left_5()
-            .right_5()
+            .top(px(TOP_MARGIN))
+            .left(px(bar_left(window, TOP_MARGIN)))
+            .right(px(TOP_MARGIN))
             .flex()
             .items_center()
             .gap_3()

@@ -45,5 +45,13 @@ targets are left out. Changes:
   - `src/platform/windows/shaders.hlsl` (`backdrop_blur_*`) and `build.rs` (module list).
   - The other renderers (Metal, Linux) don't know the tag, so the app only uses it on
     Windows.
+- The window's buttons and moving it, on macOS (for a window whose title bar appears
+  transparent):
+  - `src/platform/mac/window.rs`: `start_window_move` moves the window with the mouse
+    (`performWindowDragWithEvent:` with the event being handled, spawned so it runs after
+    GPUI's handling); `set_window_buttons_opacity` sets the close, minimize and zoom buttons'
+    alpha, hiding them at 0.
+  - `src/platform.rs` (`PlatformWindow::set_window_buttons_opacity`, a no-op elsewhere) and
+    `src/window.rs` (`Window::set_window_buttons_opacity`).
 
 To update GPUI, copy the new release over this folder and apply the same changes again.

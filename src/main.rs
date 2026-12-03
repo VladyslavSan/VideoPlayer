@@ -65,9 +65,9 @@ fn main() {
                 window_bounds: Some(place.bounds(cx)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Video Player".into()),
-                    // On Windows the app draws the window's buttons itself.
-                    appears_transparent: ui::window_controls::DRAWN,
-                    ..Default::default()
+                    // The app's own bars stand in for the title bar.
+                    appears_transparent: ui::window_controls::NO_TITLE_BAR,
+                    traffic_light_position: ui::window_controls::system_buttons_at(),
                 }),
                 // A test window is shown by `test_window::show` instead.
                 focus: !testing,

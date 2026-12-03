@@ -1749,7 +1749,8 @@ impl Window {
         self.platform_window.show_window_menu(position)
     }
 
-    /// Tells the compositor to take control of window movement (Wayland and X11)
+    /// Tells the compositor to take control of window movement (Wayland, X11
+    /// and macOS, where it moves with the mouse from the event being handled)
     ///
     /// Events may not be received during a move operation.
     pub fn start_window_move(&self) {
@@ -4396,6 +4397,12 @@ impl Window {
     /// This is macOS specific.
     pub fn titlebar_double_click(&self) {
         self.platform_window.titlebar_double_click();
+    }
+
+    /// Fades the system's close, minimize and zoom buttons (0 hides them,
+    /// and they take no clicks). This is macOS specific.
+    pub fn set_window_buttons_opacity(&self, opacity: f32) {
+        self.platform_window.set_window_buttons_opacity(opacity);
     }
 
     /// Gets the window's title at the platform level.
