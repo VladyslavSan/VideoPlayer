@@ -133,7 +133,9 @@ impl Player {
         if self.status.paused {
             self.up_next.hold(TICK);
         }
-        let in_credits = self.markers.in_credits(self.status.position);
+        let in_credits = self
+            .markers
+            .in_end_credits(self.status.position, self.status.duration);
         let next = self.playing.next().map(|e| e.key.clone());
         let step = self
             .up_next

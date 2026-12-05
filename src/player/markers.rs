@@ -4,8 +4,11 @@
 use super::segments::{self, Chapter};
 use crate::video::{Segment, SegmentKind};
 
-/// Credits that start after this fraction of the video are its end credits.
-const END_CREDITS_FROM: f64 = 0.7;
+/// Credits that end in this last share of the video (a preview or a scene
+/// may follow them) are its end credits ...
+const END_CREDITS_TAIL: f64 = 0.1;
+/// ... and at most this long before its end, in seconds (a long film).
+const END_CREDITS_TAIL_MAX: f64 = 300.0;
 /// A mark this close to the end (or to another mark) isn't worth a jump, in seconds.
 const MARK_SPACING: f64 = 1.0;
 /// Going back from less than this far into a part goes to the mark before it.
@@ -95,6 +98,13 @@ impl Markers {
         self.add(SegmentSource::Chapters, found);
     }
 
+    /// Whether `segment` is the end credits: credits (or a part marked so
+    /// by mistake) earlier on are skipped like an intro instead.
+    fn is_end_credits(segment: &Segment, duration: f64) -> bool {
+        segment.kind == SegmentKind::Credits
+            && duration - segment.end <= (duration * END_CREDITS_TAIL).min(END_CREDITS_TAIL_MAX)
+    }
+
     fn segment_at(&self, position: f64) -> Option<Segment> {
         self.segments
             .iter()
@@ -102,28 +112,28 @@ impl Markers {
             .copied()
     }
 
-    pub(super) fn in_credits(&self, position: f64) -> bool {
+    pub(super) fn in_end_credits(&self, position: f64, duration: f64) -> bool {
         self.segment_at(position)
-            .is_some_and(|s| s.kind == SegmentKind::Credits)
+            .is_some_and(|s| Self::is_end_credits(&s, duration))
     }
 
     /// Whether the end credits have started (opening credits don't count).
     pub(super) fn end_credits_started(&self, position: f64, duration: f64) -> bool {
-        self.segments.iter().any(|s| {
-            s.kind == SegmentKind::Credits
-                && s.start >= duration * END_CREDITS_FROM
-                && position >= s.start
-        })
+        self.segments
+            .iter()
+            .any(|s| Self::is_end_credits(s, duration) && position >= s.start)
     }
 
-    /// What the skip button offers at `position`, while a part can be skipped.
-    pub(super) fn skip_target(&self, position: f64) -> Option<SkipTarget> {
+    /// What the skip button offers at `position`, while a part can be
+    /// skipped; not the end credits, which "Up next" counts down through.
+    pub(super) fn skip_target(&self, position: f64, duration: f64) -> Option<SkipTarget> {
         let segment = self.segment_at(position)?;
         let label = match segment.kind {
             SegmentKind::Intro => "Skip Intro",
             SegmentKind::Recap => "Skip Recap",
             SegmentKind::Preview => "Skip Preview",
-            SegmentKind::Credits => return None,
+            _ if Self::is_end_credits(&segment, duration) => return None,
+            SegmentKind::Credits => "Skip Credits",
         };
         // Not in the last second, where skipping would barely move.
         (position < segment.end - 1.0).then_some(SkipTarget {
@@ -245,26 +255,64 @@ mod tests {
     fn the_skip_button_names_the_part_and_jumps_to_its_end() {
         let markers = episode();
         assert_eq!(
-            markers.skip_target(10.0),
+            markers.skip_target(10.0, 1400.0),
             Some(SkipTarget {
                 label: "Skip Recap",
                 end: 30.0
             })
         );
         assert_eq!(
-            markers.skip_target(60.0).map(|t| t.label),
+            markers.skip_target(60.0, 1400.0).map(|t| t.label),
             Some("Skip Intro")
         );
-        assert_eq!(markers.skip_target(500.0), None);
+        assert_eq!(markers.skip_target(500.0, 1400.0), None);
     }
 
     #[test]
     fn nothing_is_skipped_in_a_parts_last_second_or_in_the_credits() {
         let markers = episode();
-        assert_eq!(markers.skip_target(119.5), None);
-        assert_eq!(markers.skip_target(1350.0), None);
-        assert!(markers.in_credits(1350.0));
-        assert!(!markers.in_credits(1400.0));
+        assert_eq!(markers.skip_target(119.5, 1400.0), None);
+        assert_eq!(markers.skip_target(1350.0, 1400.0), None);
+        assert!(markers.in_end_credits(1350.0, 1400.0));
+        assert!(!markers.in_end_credits(1400.0, 1400.0));
+    }
+
+    #[test]
+    fn credits_partway_through_are_skipped_not_followed_by_up_next() {
+        let mut markers = Markers::new();
+        markers.add(
+            SegmentSource::Server,
+            vec![
+                segment(SegmentKind::Credits, 600.0, 690.0),
+                segment(SegmentKind::Credits, 1100.0, 1190.0),
+                segment(SegmentKind::Credits, 1240.0, 1370.0),
+            ],
+        );
+        assert_eq!(
+            markers.skip_target(620.0, 1400.0),
+            Some(SkipTarget {
+                label: "Skip Credits",
+                end: 690.0
+            })
+        );
+        assert!(!markers.in_end_credits(620.0, 1400.0));
+        // Late on, but well before the end.
+        assert!(markers.skip_target(1150.0, 1400.0).is_some());
+        assert!(!markers.end_credits_started(1150.0, 1400.0));
+        // A preview may follow the end credits.
+        assert_eq!(markers.skip_target(1300.0, 1400.0), None);
+        assert!(markers.in_end_credits(1300.0, 1400.0));
+    }
+
+    #[test]
+    fn a_films_end_credits_end_within_five_minutes_of_its_end() {
+        let mut markers = Markers::new();
+        // A two-hour film: 10% would be twelve minutes.
+        let credits = |start: f64, end: f64| segment(SegmentKind::Credits, start, end);
+        markers.add(SegmentSource::Server, vec![credits(6000.0, 6480.0)]);
+        assert!(!markers.in_end_credits(6100.0, 7200.0));
+        markers.add(SegmentSource::Server, vec![credits(6500.0, 7000.0)]);
+        assert!(markers.in_end_credits(6600.0, 7200.0));
     }
 
     #[test]

@@ -117,7 +117,8 @@ impl Player {
 
     /// What the skip button offers now, while a part can be skipped.
     pub(super) fn skip_target(&self) -> Option<SkipTarget> {
-        self.markers.skip_target(self.status.position)
+        self.markers
+            .skip_target(self.status.position, self.status.duration)
     }
 
     pub(super) fn skip_segment(&mut self) {
