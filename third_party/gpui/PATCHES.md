@@ -50,7 +50,9 @@ targets are left out. Changes:
   - `src/platform/mac/window.rs`: `start_window_move` moves the window with the mouse
     (`performWindowDragWithEvent:` with the event being handled, spawned so it runs after
     GPUI's handling); `set_window_buttons_opacity` sets the close, minimize and zoom buttons'
-    alpha, hiding them at 0 (shown again, they go back to `traffic_light_position`).
+    alpha, hiding them at 0. (AppKit lays them out again as their alpha changes, so a
+    window that fades them keeps them where AppKit puts them, without a
+    `traffic_light_position`.)
   - `src/platform.rs` (`PlatformWindow::set_window_buttons_opacity`, a no-op elsewhere) and
     `src/window.rs` (`Window::set_window_buttons_opacity`).
 

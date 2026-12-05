@@ -67,7 +67,9 @@ fn main() {
                     title: Some("Video Player".into()),
                     // The app's own bars stand in for the title bar.
                     appears_transparent: ui::window_controls::NO_TITLE_BAR,
-                    traffic_light_position: ui::window_controls::system_buttons_at(),
+                    // The Mac's own buttons stay where it puts them: they
+                    // fade in the player, and AppKit lays them out again.
+                    ..Default::default()
                 }),
                 // A test window is shown by `test_window::show` instead.
                 focus: !testing,

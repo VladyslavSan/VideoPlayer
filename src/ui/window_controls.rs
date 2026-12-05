@@ -4,8 +4,8 @@
 //! Mac's own buttons sit over the top left corner.
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, Div, Pixels, Point, Rgba, SharedString, Window,
-    WindowControlArea, div, point, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, Div, Rgba, SharedString, Window, WindowControlArea,
+    div, prelude::*, px, rgb, rgba,
 };
 
 use super::icons::{Icon, icon};
@@ -17,9 +17,6 @@ pub const NO_TITLE_BAR: bool = cfg!(any(windows, target_os = "macos"));
 pub const DRAWN: bool = cfg!(windows);
 /// Whether the system's buttons sit over the window's top left corner.
 const SYSTEM_BUTTONS: bool = cfg!(target_os = "macos");
-/// Where the system's buttons sit, from the window's top left corner; they
-/// stay within the title bar the system keeps under the window's content.
-const SYSTEM_BUTTONS_AT: (f32, f32) = (14.0, 12.0);
 /// Room the system's buttons take at the left of a bar, a gap included.
 const SYSTEM_BUTTONS_ROOM: f32 = 84.0;
 /// A button's diameter.
@@ -101,12 +98,6 @@ fn glyph_shown(glyph: Icon) -> AnyElement {
             |glyph, shown| glyph.opacity(shown),
         )
         .into_any_element()
-}
-
-/// Where the system's buttons go, for the window's options.
-pub fn system_buttons_at() -> Option<Point<Pixels>> {
-    let (x, y) = SYSTEM_BUTTONS_AT;
-    SYSTEM_BUTTONS.then(|| point(px(x), px(y)))
 }
 
 /// How far in from the window's left a bar along its top starts, leaving

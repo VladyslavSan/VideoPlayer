@@ -1527,7 +1527,8 @@ impl PlatformWindow for MacWindow {
             NSWindowButton::NSWindowZoomButton,
         ];
         let hidden = opacity <= 0.0;
-        let mut shown_again = false;
+        // AppKit lays the buttons out again as their alpha changes, back
+        // where it would have them: a `traffic_light_position` doesn't last.
         unsafe {
             for kind in buttons {
                 let button: id = msg_send![this.native_window, standardWindowButton: kind];
@@ -1538,13 +1539,8 @@ impl PlatformWindow for MacWindow {
                 let was_hidden: BOOL = msg_send![button, isHidden];
                 if (was_hidden == YES) != hidden {
                     let _: () = msg_send![button, setHidden: hidden.to_objc()];
-                    shown_again |= !hidden;
                 }
             }
-        }
-        // Showing them lays them out again where AppKit would have them.
-        if shown_again {
-            this.move_traffic_light();
         }
     }
 
