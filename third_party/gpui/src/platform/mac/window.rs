@@ -1526,6 +1526,8 @@ impl PlatformWindow for MacWindow {
             NSWindowButton::NSWindowMiniaturizeButton,
             NSWindowButton::NSWindowZoomButton,
         ];
+        let hidden = opacity <= 0.0;
+        let mut shown_again = false;
         unsafe {
             for kind in buttons {
                 let button: id = msg_send![this.native_window, standardWindowButton: kind];
@@ -1533,8 +1535,16 @@ impl PlatformWindow for MacWindow {
                     continue;
                 }
                 let _: () = msg_send![button, setAlphaValue: opacity.clamp(0.0, 1.0) as f64];
-                let _: () = msg_send![button, setHidden: (opacity <= 0.0).to_objc()];
+                let was_hidden: BOOL = msg_send![button, isHidden];
+                if (was_hidden == YES) != hidden {
+                    let _: () = msg_send![button, setHidden: hidden.to_objc()];
+                    shown_again |= !hidden;
+                }
             }
+        }
+        // Showing them lays them out again where AppKit would have them.
+        if shown_again {
+            this.move_traffic_light();
         }
     }
 
