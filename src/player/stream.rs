@@ -14,6 +14,10 @@ use crate::video::{ExternalSubtitle, VideoSurface};
 /// connection went and what was buffered ran out. One that breaks off
 /// closer to its end has ended: there's nothing left to open it again for.
 const BROKE_OFF_BEFORE_END: f64 = 20.0;
+/// A stream that ends again this close to where it last broke off, once
+/// opened again there, has really ended: its file is shorter than it says
+/// (a wrong length in its header).
+const SAME_PLACE: f64 = 5.0;
 /// Seconds to wait between attempts to open a broken-off stream again.
 const REOPEN_WAITS: [u64; 5] = [2, 3, 5, 8, 10];
 /// How long mpv gets to open a stream at the very start before an idle
@@ -111,10 +115,12 @@ pub(super) struct Stream {
     video_shown: bool,
     /// Where it last played fine.
     last_good: Option<f64>,
-    /// How long it is, as of when it last played fine.
+    /// How long it is, once mpv has said.
     length: Option<f64>,
-    /// It broke off at its very end, which counts as the end.
-    ran_out: bool,
+    /// Where it last broke off.
+    last_break: Option<f64>,
+    /// It was found to have ended (logged once).
+    found_end: bool,
     /// The stream broke off; trying to open it again.
     stall: Option<Stall>,
     /// mpv's decoding pipeline as last logged.
@@ -130,7 +136,8 @@ impl Stream {
             video_shown: false,
             last_good: None,
             length: None,
-            ran_out: false,
+            last_break: None,
+            found_end: false,
             stall: None,
             pipeline: String::new(),
         }
@@ -156,19 +163,27 @@ impl Stream {
         failed_to_open || signs.ended_early()
     }
 
-    /// Remembers where it plays fine, to carry on from after a break.
+    /// Remembers where it plays fine, to carry on from after a break, and
+    /// how long it is (even if it's at its end already: started there).
     fn note_good(&mut self, signs: &Signs) {
+        if signs.open && signs.duration > 0.0 {
+            self.length = Some(signs.duration);
+        }
         if signs.open && !signs.ended && signs.position > 0.0 {
             self.last_good = Some(signs.position);
-            self.length = Some(signs.duration).filter(|d| *d > 0.0);
         }
     }
 
-    /// The stream's length, if it broke off so close to its end that it
-    /// has ended.
-    fn ended_at(&self) -> Option<f64> {
-        let (at, length) = (self.last_good?, self.length?);
-        (at >= length - BROKE_OFF_BEFORE_END).then_some(length)
+    /// Where the stream really ends, if breaking off at `at` is its end:
+    /// it's in its last seconds, or it ended again where it last broke off.
+    fn end(&self, at: f64, signs: &Signs) -> Option<f64> {
+        if let Some(length) = self.length.filter(|l| at >= l - BROKE_OFF_BEFORE_END) {
+            return Some(length);
+        }
+        let again = self
+            .last_break
+            .is_some_and(|b| (at - b).abs() <= SAME_PLACE);
+        (signs.ended && again).then_some(at)
     }
 
     /// mpv was given `url`: until it reports that source, nothing is shown.
@@ -257,23 +272,27 @@ impl Player {
             self.stream.note_good(&signs);
             return false;
         }
-        if let Some(length) = self.stream.ended_at() {
-            if !self.stream.ran_out {
-                eprintln!("[player] the stream broke off at its end ({length:.0} s): ended");
-                self.stream.ran_out = true;
-            }
-            // As if mpv had reached the end: up next, or leaving.
-            self.status.duration = length;
-            self.status.position = length;
-            self.status.ended = true;
-            self.follow_end(cx);
-            return true;
-        }
         let at = self
             .stream
             .last_good
             .unwrap_or_else(|| self.video.last_start());
+        if let Some(end) = self.stream.end(at, &signs) {
+            if !self.stream.found_end {
+                eprintln!(
+                    "[player] the stream ends at {end:.0} s, not {:.0} s",
+                    signs.duration
+                );
+                self.stream.found_end = true;
+            }
+            // As if mpv had reached the end: up next, or leaving.
+            self.status.duration = end;
+            self.status.position = end;
+            self.status.ended = true;
+            self.follow_end(cx);
+            return true;
+        }
         eprintln!("[player] the stream broke off at {at:.0} s; reconnecting");
+        self.stream.last_break = Some(at);
         // Keep playing once it's back, unless the viewer had paused.
         let play = !self.reporting.said_paused();
         self.stream.stall = Some(Stall::begin(at, play, Instant::now()));
@@ -387,19 +406,75 @@ mod tests {
     #[test]
     fn breaking_off_in_the_last_seconds_is_the_end() {
         let mut stream = Stream::new();
+        let end = |position| Signs {
+            ended: true,
+            position,
+            duration: 1452.0,
+            ..signs()
+        };
+        stream.note_good(&Signs {
+            position: 1440.0,
+            duration: 1452.0,
+            ..signs()
+        });
+        assert_eq!(stream.end(1440.0, &end(1440.0)), Some(1452.0));
+        assert_eq!(stream.end(1400.0, &end(1400.0)), None);
+        assert_eq!(Stream::new().end(1440.0, &end(1440.0)), None);
+    }
+
+    #[test]
+    fn a_stream_started_at_its_end_still_knows_its_length() {
+        let mut stream = Stream::new();
+        // Opened 0.3 s before the end: playing, before mpv knows its length…
+        stream.note_good(&Signs {
+            position: 1451.7,
+            duration: 0.0,
+            ..signs()
+        });
+        // …then at its end at once.
+        stream.note_good(&Signs {
+            ended: true,
+            position: 1452.0,
+            duration: 1452.0,
+            ..signs()
+        });
+        let ended = Signs {
+            ended: true,
+            ..signs()
+        };
+        assert_eq!(stream.end(1451.7, &ended), Some(1452.0));
+    }
+
+    #[test]
+    fn a_file_shorter_than_it_says_ends_where_it_ends_again() {
+        // Its header says an hour; it ends at 1452 s.
+        let mut stream = Stream::new();
+        let at_end = Signs {
+            ended: true,
+            position: 1452.0,
+            duration: 3600.0,
+            ..signs()
+        };
         stream.note_good(&Signs {
             position: 1450.0,
-            duration: 1452.0,
+            duration: 3600.0,
             ..signs()
         });
-        assert_eq!(stream.ended_at(), Some(1452.0));
-        stream.note_good(&Signs {
-            position: 1400.0,
-            duration: 1452.0,
-            ..signs()
-        });
-        assert_eq!(stream.ended_at(), None);
-        assert_eq!(Stream::new().ended_at(), None);
+        // The first time, it may be a dropped connection.
+        assert_eq!(stream.end(1450.0, &at_end), None);
+        stream.last_break = Some(1450.0);
+        // Opened again there, it ends again: that's its end.
+        assert_eq!(stream.end(1452.0, &at_end), Some(1452.0));
+        // A break far from the last one is still a break.
+        assert_eq!(stream.end(1200.0, &at_end), None);
+        // So is failing to open at the same place (no end reached).
+        let idle = Signs {
+            open: false,
+            idle: true,
+            ended: false,
+            ..at_end
+        };
+        assert_eq!(stream.end(1452.0, &idle), None);
     }
 
     #[test]
