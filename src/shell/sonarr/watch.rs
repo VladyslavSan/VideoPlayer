@@ -38,6 +38,11 @@ impl CheckEvery {
         }
     }
 
+    /// Whether a check is due, this long (in seconds) after the last.
+    pub(in crate::shell) fn due(self, since: i64) -> bool {
+        since >= self.seconds() - EARLY
+    }
+
     fn seconds(self) -> i64 {
         let hours = match self {
             Self::Hour => 1,
@@ -145,8 +150,7 @@ impl SeasonWatch {
 
     /// Whether it's time (as of `now`) to ask Sonarr about it again.
     pub(super) fn check_due(&self, now: i64, every: CheckEvery) -> bool {
-        self.checked
-            .is_none_or(|at| now - at >= every.seconds() - EARLY)
+        self.checked.is_none_or(|at| every.due(now - at))
     }
 
     /// Whether a check searches the indexers: the season is over, and no
@@ -193,20 +197,20 @@ impl SeasonWatch {
                 format!("{title}: season {season} is out as a season pack"),
                 format!(
                     "On {}. Not on {} yet.",
-                    names(self.heard.packs.iter()),
-                    names(self.preferred.iter())
+                    indexer_names(self.heard.packs.iter()),
+                    indexer_names(self.preferred.iter())
                 ),
             ),
             Stage::Wanted if !preferred.is_empty() => (
                 format!(
                     "{title}: season {season} is out on {}",
-                    names(preferred.iter().copied())
+                    indexer_names(preferred.iter().copied())
                 ),
                 "A season pack is ready to download.".to_string(),
             ),
             Stage::Wanted => (
                 format!("{title}: season {season} is out as a season pack"),
-                format!("On {}.", names(self.heard.packs.iter())),
+                format!("On {}.", indexer_names(self.heard.packs.iter())),
             ),
         };
         Notice {
@@ -246,23 +250,23 @@ impl SeasonWatch {
             Stage::Finished => format!("{finished}. No season pack on the indexers yet."),
             Stage::Pack => format!(
                 "{finished}. Season pack on {}; not on {} yet.",
-                names(self.heard.packs.iter()),
-                names(self.preferred.iter())
+                indexer_names(self.heard.packs.iter()),
+                indexer_names(self.preferred.iter())
             ),
             Stage::Wanted if !preferred.is_empty() => format!(
                 "{finished}. Season pack on {}, ready to download.",
-                names(preferred.iter().copied())
+                indexer_names(preferred.iter().copied())
             ),
             Stage::Wanted => format!(
                 "{finished}. Season pack on {}.",
-                names(self.heard.packs.iter())
+                indexer_names(self.heard.packs.iter())
             ),
         }
     }
 }
 
 /// "UTOPIA, TorrentLeech": indexers by their short names.
-fn names<'a>(indexers: impl Iterator<Item = &'a String>) -> String {
+pub(in crate::shell) fn indexer_names<'a>(indexers: impl Iterator<Item = &'a String>) -> String {
     let names: Vec<&str> = indexers.map(|name| short_indexer(name)).collect();
     names.join(", ")
 }

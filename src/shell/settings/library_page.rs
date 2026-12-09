@@ -66,7 +66,7 @@ impl Settings {
         vec![
             widgets::section("Jellyfin servers", self.servers(window, cx)),
             widgets::section("Folders", self.folders(cx)),
-            widgets::section("Watched seasons", self.watch_checks(cx)),
+            widgets::section("Waiting For", self.watch_checks(cx)),
         ]
     }
 
@@ -81,7 +81,7 @@ impl Settings {
         let before = CheckEvery::ALL.iter().position(|every| *every == chosen);
         let choices = Choices {
             id: ROW,
-            title: "Check with Sonarr",
+            title: "Check",
             options,
             was: self.repicked(ROW),
         };
@@ -90,8 +90,9 @@ impl Settings {
             this.preferences().set_watch_checks(CheckEvery::ALL[index]);
         });
         div().flex().flex_col().gap_3().child(chips).child(note(
-            "How often the app asks whether a watched season has finished airing and, once it \
-             has, searches your indexers for a season pack. Only while the app is open.",
+            "How often the app asks Sonarr whether a watched season has finished airing, and \
+             Radarr whether a watched movie is out, and searches your indexers for releases. \
+             Only while the app is open.",
         ))
     }
 

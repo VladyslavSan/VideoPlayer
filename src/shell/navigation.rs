@@ -30,6 +30,8 @@ pub(super) enum Screen {
     Details(String),
     /// What Sonarr and Radarr are downloading.
     Downloads,
+    /// What's watched until it's out: seasons, with what's known of each.
+    Waiting,
     /// A server's Sonarr or Radarr: adding to it, and what it's doing.
     Arr(i64, Kind),
     /// Something Sonarr or Radarr lists but Jellyfin lacks: server, app, its id.
@@ -50,6 +52,7 @@ impl Screen {
                 | Screen::Movies(_)
                 | Screen::Shows(_)
                 | Screen::Downloads
+                | Screen::Waiting
                 | Screen::Arr(..)
         )
     }
@@ -423,6 +426,7 @@ mod tests {
         assert!(Screen::Source(Some(1)).is_tab());
         assert!(Screen::Movies(local).is_tab());
         assert!(Screen::Downloads.is_tab());
+        assert!(Screen::Waiting.is_tab());
         assert!(Screen::Arr(1, Kind::Sonarr).is_tab());
         assert!(!show("Dark").is_tab());
         assert!(!Screen::Details("jf-1-a".into()).is_tab());

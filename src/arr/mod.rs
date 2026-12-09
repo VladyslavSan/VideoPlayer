@@ -23,7 +23,7 @@ pub use activity::{Download, Event, Recent, State as DownloadState, Subject};
 pub use add::{AddOptions, Candidate, Monitor, Setup};
 #[cfg(test)]
 pub use add::{Habits, RootFolder, Tag};
-pub use library::{Art, Have, Tracked};
+pub use library::{Art, Have, MovieState, Tracked};
 pub use metadata::{Collection, CollectionMovie, MetaEpisode, show_episodes};
 pub use picture::readable;
 pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
@@ -185,6 +185,17 @@ impl Release {
             Some("dvd") => 1,
             _ => 0,
         }
+    }
+
+    /// Made to watch at home: from a streaming service or a disc, not
+    /// filmed in a cinema (Sonarr's and Radarr's names for the sources).
+    pub fn home_release(&self) -> bool {
+        let source = self.quality.as_ref().map(|q| &q["quality"]["source"]);
+        let source = source.and_then(Value::as_str).map(str::to_lowercase);
+        matches!(
+            source.as_deref(),
+            Some("web" | "webdl" | "webrip" | "bluray" | "blurayraw")
+        )
     }
 
     pub fn languages(&self) -> Vec<String> {
@@ -411,6 +422,19 @@ impl Client {
             .get(&format!("/release?seriesId={series}&seasonNumber={season}"))?;
         sort_releases(&mut releases);
         Ok(releases)
+    }
+
+    /// Searches the indexers for a movie, like Radarr's interactive search.
+    pub fn movie_releases(&self, id: i64) -> Result<Vec<Release>> {
+        let mut releases: Vec<Release> = self.patient().get(&format!("/release?movieId={id}"))?;
+        sort_releases(&mut releases);
+        Ok(releases)
+    }
+
+    /// Where a movie stands in Radarr: out yet, and downloaded.
+    pub fn movie_state(&self, id: i64) -> Result<MovieState> {
+        let movie: Value = self.get(&format!("/movie/{id}"))?;
+        Ok(library::movie_state(&movie))
     }
 
     /// The indexers that can be searched by hand, by name.
@@ -654,6 +678,11 @@ mod tests {
         assert_eq!((web.resolution(), web.source_rank()), (1080, 5));
         let unknown = release(Value::Null);
         assert_eq!((unknown.resolution(), unknown.source_rank()), (0, 0));
+        assert!(remux.home_release() && web.home_release() && !unknown.home_release());
+        // Radarr's names.
+        let source = |source: &str| release(json!({"quality": {"source": source}}));
+        assert!(source("webdl").home_release() && source("bluray").home_release());
+        assert!(!source("telesync").home_release() && !source("cam").home_release());
     }
 
     #[test]

@@ -164,7 +164,7 @@ pub(super) fn indexers(releases: &[Release]) -> Vec<(String, usize)> {
 
 /// An indexer's name without what Prowlarr adds: "UTOPIA (API) (Prowlarr)"
 /// is "UTOPIA".
-pub(super) fn short_indexer(name: &str) -> &str {
+pub(in crate::shell) fn short_indexer(name: &str) -> &str {
     let mut short = name.trim();
     for added in [" (Prowlarr)", " (API)"] {
         short = short.strip_suffix(added).unwrap_or(short);

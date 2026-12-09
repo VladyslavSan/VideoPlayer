@@ -1,7 +1,8 @@
 //! The page of a show or movie that Sonarr or Radarr keeps and Jellyfin
 //! doesn't have (yet), opened from the app's list: its picture and
 //! overview, and getting it. A show lists its seasons, each with Sonarr's
-//! Download and Choose Release; a movie has Radarr's Download.
+//! Download and Choose Release; a movie has Radarr's Download, and Notify
+//! When Out with its watch under the buttons.
 
 use std::time::{Duration, Instant};
 
@@ -11,6 +12,7 @@ use super::{Event, Pages};
 use crate::arr::connections::Id;
 use crate::arr::{Art, Have, Kind, Tracked};
 use crate::shell::details::{self, Details, Hero, Overview, SHOW_HERO_HEIGHT, format_runtime};
+use crate::shell::radarr::{self, MovieKey as WatchKey};
 use crate::shell::season_block::{self, Episodes};
 use crate::shell::sonarr::{self, tracked_show};
 use crate::shell::{ERROR, MUTED, widgets};
@@ -126,6 +128,9 @@ impl Pages {
     /// Opens the page of something `app` tracks that the library lacks.
     pub(in crate::shell) fn open_tracked(&mut self, app: Id, id: i64, cx: &mut Context<Self>) {
         cx.emit(Event::TrackedOpened { app, id });
+        // Opened from elsewhere (Waiting For, a notification): the page
+        // is drawn from the app's list.
+        self.load_list(app, false, cx);
         if app.kind == Kind::Sonarr {
             // Fresh each time the page opens.
             self.shows
@@ -213,6 +218,7 @@ impl Pages {
                     .pt_5()
                     .children(actions),
             )
+            .children((kind == Kind::Radarr).then(|| self.movie_watch(server, id, cx)))
             .children(details::overview(&self.motion, about))
             .into_any_element();
 
@@ -284,6 +290,17 @@ impl Pages {
                 move |this, _, cx| this.download_movie(server, id, cx),
             ));
         }
+        let watch = WatchKey {
+            server,
+            movie: item.id,
+        };
+        let downloaded = matches!(item.have, Have::Movie { file: true, .. });
+        if !downloaded || self.movies.read(cx).watch(watch).is_some() {
+            let movies = &self.movies;
+            let button =
+                radarr::drawing::watch_button(movies, watch, &item.title, &self.motion, cx);
+            controls.push(button);
+        }
         controls.push(
             div()
                 .text_sm()
@@ -292,6 +309,18 @@ impl Pages {
                 .into_any_element(),
         );
         controls
+    }
+
+    /// The movie's watch, under its buttons; its height eases as it comes
+    /// and goes.
+    fn movie_watch(&self, server: i64, movie: i64, cx: &mut Context<Self>) -> AnyElement {
+        let key = WatchKey { server, movie };
+        let panel = radarr::drawing::watch_panel(&self.movies, key, &self.motion, cx);
+        let panel = div().children(panel.map(|panel| div().pt_4().child(panel)));
+        self.motion.resizing(
+            format!("movie-watch-{server}-{movie}"),
+            panel.into_any_element(),
+        )
     }
 
     fn download_movie(&mut self, server: i64, id: i64, cx: &mut Context<Self>) {

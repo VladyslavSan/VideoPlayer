@@ -32,6 +32,7 @@ mod page_motion;
 mod playback;
 mod posters;
 mod preferences;
+mod radarr;
 mod season_block;
 mod seasons;
 mod settings;
@@ -110,6 +111,8 @@ pub struct Shell {
     apps: Rc<Apps>,
     /// What Sonarr says about shows, and what was asked of it for them.
     shows: Entity<sonarr::Shows>,
+    /// The movies watched in Radarr until they're out.
+    movies: Entity<radarr::Movies>,
     /// What Sonarr and Radarr are downloading, kept current.
     downloads: Entity<Downloads>,
     /// The library's own pages.
@@ -174,6 +177,7 @@ impl Shell {
             apps: models.connections.read(cx).apps(),
             library: models.library,
             shows: models.shows,
+            movies: models.movies,
             downloads: models.downloads,
             navigation: Navigation::new(),
             search,
@@ -188,7 +192,7 @@ impl Shell {
             window_place,
         };
         shell.watch_window(window, cx);
-        shell.watch_seasons(window, cx);
+        shell.keep_watch(window, cx);
         if let Some(dir) = crate::test_window::capture_dir() {
             shell.serve_test_captures(dir, window, cx);
         }
@@ -239,9 +243,9 @@ impl Shell {
         .detach();
     }
 
-    /// Starts checking the watched seasons; a click on one's notification
-    /// brings the window up on its show.
-    fn watch_seasons(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Starts checking the watched seasons and movies; a click on one's
+    /// notification brings the window up on its show or movie.
+    fn keep_watch(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(
             &self.shows,
             window,
@@ -254,6 +258,29 @@ impl Shell {
         )
         .detach();
         self.shows.update(cx, |shows, cx| shows.keep_watch(cx));
+        cx.subscribe_in(
+            &self.movies,
+            window,
+            |this, _, opened: &radarr::WatchOpened, window, cx| {
+                if !crate::test_window::enabled() {
+                    window.activate_window();
+                }
+                let (server, id) = (opened.key.server, opened.key.movie);
+                this.open_movie(server, id, cx);
+            },
+        )
+        .detach();
+        self.movies.update(cx, |movies, cx| movies.keep_watch(cx));
+    }
+
+    /// Shows the page of a movie that the server's Radarr tracks.
+    fn open_movie(&mut self, server: i64, id: i64, cx: &mut Context<Self>) {
+        let app = Id {
+            server,
+            kind: Kind::Radarr,
+        };
+        self.arr
+            .update(cx, |pages, cx| pages.open_tracked(app, id, cx));
     }
 
     /// Shows a watched season's show, by its name here.
@@ -288,6 +315,7 @@ impl Shell {
             }
             arr::Event::LibraryOpened { target } => self.open_target(target, cx),
             arr::Event::NameTyped => self.search_changed(cx),
+            arr::Event::WatchOpened { show } => self.open_watched(show, cx),
         }
         cx.notify();
     }
@@ -350,7 +378,6 @@ impl Shell {
                 StartAt::Beginning => self.play_from_start(key, window, cx),
             },
             browse::Event::ConnectAsked => self.open_connect(window, cx),
-            browse::Event::WatchOpened { show } => self.open_watched(show, cx),
         }
         cx.notify();
     }
@@ -464,6 +491,7 @@ impl Shell {
                 Ok(arr.update(cx, |arr, cx| arr.found_page(app, key, window, cx)))
             }
             Screen::Downloads => Ok(self.downloads_page.update(cx, |page, cx| page.page(cx))),
+            Screen::Waiting => Ok(self.arr.update(cx, |arr, cx| arr.waiting_page(cx))),
             Screen::Arr(server, kind) => {
                 let app = Id { server, kind };
                 let scroll = self.navigation.content_scroll();
@@ -513,7 +541,7 @@ impl Shell {
             Screen::Source(origin) => !browse::sources(&catalog)
                 .iter()
                 .any(|source| source.origin == *origin),
-            Screen::Downloads => self.apps.connected_ids().is_empty(),
+            Screen::Downloads | Screen::Waiting => self.apps.connected_ids().is_empty(),
             Screen::Arr(server, kind)
             | Screen::Tracked(server, kind, _)
             | Screen::Found(server, kind, _) => {

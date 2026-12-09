@@ -3,6 +3,7 @@
 //! Settings changes them; the shell reads them when a video starts.
 
 use super::posters::{DIMMEST, Light};
+use super::radarr::MovieWatch;
 use super::sonarr::{CheckEvery, ReleaseChoices, SeasonWatch};
 use crate::jellyfin::Quality;
 use crate::library::Db;
@@ -22,8 +23,10 @@ const SOUND_SETTINGS: &str = "night_mode_profiles";
 const RELEASE_LIST: &str = "release_list";
 /// The seasons being watched until they're complete (`SeasonWatch`es, as JSON).
 const SEASON_WATCHES: &str = "season_watches";
-/// How often watched seasons are checked (`CheckEvery`).
+/// How often watched seasons and movies are checked (`CheckEvery`).
 const WATCH_CHECKS: &str = "season_watch_checks";
+/// The movies watched until they're out (`MovieWatch`es, as JSON).
+const MOVIE_WATCHES: &str = "movie_watches";
 const POSTER_REST: &str = "poster_brightness";
 const POSTER_LIT: &str = "poster_hover_brightness";
 /// Poster brightness at rest and lit, as fractions of the picture's own.
@@ -153,7 +156,22 @@ impl<'a> Preferences<'a> {
         }
     }
 
-    /// How often watched seasons are checked.
+    /// The movies being watched; none if what was saved can't be read.
+    pub(super) fn movie_watches(self) -> Vec<MovieWatch> {
+        let saved = self.text(MOVIE_WATCHES);
+        saved
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_movie_watches(self, watches: &[MovieWatch]) {
+        let json = serde_json::to_string(watches).unwrap_or_default();
+        if let Err(e) = self.db.set_setting(MOVIE_WATCHES, &json) {
+            eprintln!("[settings] saving the watched movies: {e:#}");
+        }
+    }
+
+    /// How often watched seasons and movies are checked.
     pub(super) fn watch_checks(self) -> CheckEvery {
         let saved = self.text(WATCH_CHECKS);
         saved.map_or_else(CheckEvery::default, |saved| {

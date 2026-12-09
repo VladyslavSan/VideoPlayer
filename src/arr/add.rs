@@ -153,6 +153,13 @@ impl Candidate {
     pub fn is_anime(&self) -> bool {
         is_anime(&self.raw)
     }
+
+    /// A movie that isn't out to watch at home yet: announced, or only in
+    /// cinemas.
+    pub fn coming(&self) -> bool {
+        let status = self.status.as_deref().map(str::to_lowercase);
+        matches!(status.as_deref(), Some("tba" | "announced" | "incinemas"))
+    }
 }
 
 fn text_at(v: &Value) -> Option<String> {
@@ -528,6 +535,19 @@ mod tests {
         assert_eq!(setup.suggest(true), 1);
         assert_eq!(setup.suggest(false), 0);
         assert_eq!(setup.profile_for(0), Some(7));
+    }
+
+    #[test]
+    fn a_movie_announced_or_in_cinemas_is_still_coming() {
+        let movie = |status: &str| {
+            Candidate::from(
+                Kind::Radarr,
+                json!({"title": "Dune: Part Three", "tmdbId": 1, "status": status}),
+            )
+            .unwrap()
+        };
+        assert!(movie("announced").coming() && movie("inCinemas").coming());
+        assert!(!movie("released").coming());
     }
 
     #[test]

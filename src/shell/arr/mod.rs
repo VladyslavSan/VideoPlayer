@@ -1,7 +1,7 @@
 //! The Sonarr and Radarr pages: an app's own page (everything it tracks,
 //! what it's downloading, adding to it by name), the page of a show or
-//! movie it tracks that the library lacks, and the page of a search
-//! result. `Pages` holds what they show. The shell asks it for a page's
+//! movie it tracks that the library lacks, the page of a search result,
+//! and Waiting For. `Pages` holds what they show. The shell asks it for a page's
 //! elements, and changes screen when it says so (`Event`).
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use super::cards::Cards;
 use super::page_motion::Motion;
 use super::season_block;
 use super::seasons::Seasons;
-use super::sonarr;
+use super::{radarr, sonarr};
 use crate::arr::connections::{Apps, Connections, Id};
 use crate::arr::downloads::{Downloads, Target};
 use crate::arr::{Client, Kind, Subject};
@@ -26,6 +26,7 @@ mod found_page;
 pub(super) mod sidebar;
 mod tracked_list;
 mod tracked_page;
+mod waiting_page;
 
 /// What the pages ask of the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub(super) enum Event {
     LibraryOpened { target: Target },
     /// The name field on an app's page changed.
     NameTyped,
+    /// Show a watched season's show, by its name here.
+    WatchOpened { show: String },
 }
 
 /// What the pages are made with: the shell's models, and what it shares
@@ -48,6 +51,7 @@ pub(super) struct Shared {
     pub connections: Entity<Connections>,
     pub downloads: Entity<Downloads>,
     pub shows: Entity<sonarr::Shows>,
+    pub movies: Entity<radarr::Movies>,
     pub motion: Rc<Motion>,
     pub cards: Rc<Cards>,
 }
@@ -61,6 +65,8 @@ pub(super) struct Pages {
     apps: Rc<Apps>,
     downloads: Entity<Downloads>,
     shows: Entity<sonarr::Shows>,
+    /// The movies watched until they're out.
+    movies: Entity<radarr::Movies>,
     motion: Rc<Motion>,
     cards: Rc<Cards>,
     /// The seasons open on these pages, and their folding.
@@ -86,6 +92,7 @@ impl Pages {
             connections,
             downloads,
             shows,
+            movies,
             motion,
             cards,
         } = shared;
@@ -101,6 +108,7 @@ impl Pages {
         .detach();
         cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
         cx.observe(&shows, |_, _, cx| cx.notify()).detach();
+        cx.observe(&movies, |_, _, cx| cx.notify()).detach();
         let names = Kind::ALL.map(|kind| {
             let input =
                 cx.new(|cx| TextInput::new(format!("Name of the {}", noun(kind)), false, cx));
@@ -117,6 +125,7 @@ impl Pages {
             apps: connections.read(cx).apps(),
             downloads,
             shows,
+            movies,
             motion,
             cards,
             seasons: Seasons::new(),

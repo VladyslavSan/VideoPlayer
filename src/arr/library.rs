@@ -43,6 +43,30 @@ impl Art {
     }
 }
 
+/// Where a movie stands in Radarr.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MovieState {
+    pub file: bool,
+    /// Out, by its minimum availability.
+    pub released: bool,
+    /// When it's in cinemas, if dated (Unix seconds).
+    pub in_cinemas: Option<i64>,
+    /// When it comes out to watch at home, on digital or on disc.
+    pub home_release: Option<i64>,
+}
+
+/// `/movie/{id}`'s answer.
+pub fn movie_state(v: &Value) -> MovieState {
+    let date = |key: &str| v[key].as_str().and_then(super::parse_utc);
+    let home = [date("digitalRelease"), date("physicalRelease")];
+    MovieState {
+        file: v["hasFile"].as_bool().unwrap_or(false),
+        released: v["isAvailable"].as_bool().unwrap_or(false),
+        in_cinemas: date("inCinemas"),
+        home_release: home.into_iter().flatten().min(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Tracked {
     pub id: i64,
@@ -244,6 +268,27 @@ mod tests {
         assert_eq!(show.runtime_minutes, Some(24));
         assert_eq!(show.state.as_deref(), Some("Continuing"));
         assert_eq!(list[0].overview, None);
+    }
+
+    #[test]
+    fn a_movie_comes_home_on_digital_or_disc_whichever_is_first() {
+        let state = movie_state(&json!({"hasFile": false, "isAvailable": false,
+            "inCinemas": "2026-10-02T00:00:00Z", "digitalRelease": "2026-12-20T00:00:00Z",
+            "physicalRelease": "2026-12-01T00:00:00Z"}));
+        assert_eq!(
+            state.in_cinemas,
+            super::super::parse_utc("2026-10-02T00:00:00Z")
+        );
+        assert_eq!(
+            state.home_release,
+            super::super::parse_utc("2026-12-01T00:00:00Z")
+        );
+        assert!(!state.released && !state.file);
+        let state = movie_state(&json!({"hasFile": true, "isAvailable": true}));
+        assert_eq!(
+            (state.home_release, state.file, state.released),
+            (None, true, true)
+        );
     }
 
     #[test]

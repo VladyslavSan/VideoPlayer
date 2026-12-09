@@ -331,7 +331,7 @@ impl Shows {
 }
 
 /// A chip that can be picked: its accent fades in or out when that changes.
-pub(super) struct Chip {
+pub(in crate::shell) struct Chip {
     pub id: SharedString,
     pub content: AnyElement,
     pub on: bool,
@@ -341,14 +341,14 @@ pub(super) struct Chip {
 
 /// Whether a chip was on before a change.
 #[derive(Clone, Copy)]
-pub(super) struct ChipWas {
+pub(in crate::shell) struct ChipWas {
     pub on: bool,
     /// Which change.
     pub change: u64,
 }
 
 impl Chip {
-    pub(super) fn draw(self, motion: &Motion) -> Div {
+    pub(in crate::shell) fn draw(self, motion: &Motion) -> Div {
         let Chip {
             id,
             content,
@@ -817,12 +817,12 @@ impl OpenList<'_> {
 }
 
 /// A line of muted or coloured text.
-pub(super) fn note(text: String, color: u32) -> Div {
+pub(in crate::shell) fn note(text: String, color: u32) -> Div {
     div().text_sm().text_color(rgb(color)).child(text)
 }
 
 /// A line of chips after its title.
-pub(super) fn chip_row(title: &str, chips: Vec<AnyElement>) -> AnyElement {
+pub(in crate::shell) fn chip_row(title: &str, chips: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_wrap()

@@ -1,6 +1,6 @@
 //! What a page draws of the watched seasons: a season's Notify When
 //! Complete button and its watch under the row (what's known, and which
-//! indexers to wait for), and Home's list of every watch.
+//! indexers to wait for), and Waiting For's list of every watch.
 
 use std::time::Instant;
 
@@ -180,7 +180,7 @@ impl Drawing {
         Some(motion.arriving(id, row))
     }
 
-    /// Home's list of watched seasons: each one's show and season (`open`
+    /// Waiting For's list of watched seasons: each one's show and season (`open`
     /// shows its page), what's known, and a button to stop watching.
     pub(in crate::shell) fn watch_list<V: 'static>(
         &self,
@@ -215,7 +215,7 @@ impl Drawing {
         self.state.unwatched.values().map(|u| u.at).max()
     }
 
-    /// One watched season on Home.
+    /// One watched season on Waiting For.
     fn watch_line<V: 'static>(
         &self,
         shown: &Shown,

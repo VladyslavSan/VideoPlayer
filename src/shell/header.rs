@@ -214,6 +214,7 @@ impl Shell {
             | Screen::Movies(_)
             | Screen::Shows(_)
             | Screen::Downloads
+            | Screen::Waiting
             | Screen::Arr(..) => solid(self.search_field()),
             Screen::Show(_) | Screen::Details(_) | Screen::Tracked(..) | Screen::Found(..) => {
                 back(cx)

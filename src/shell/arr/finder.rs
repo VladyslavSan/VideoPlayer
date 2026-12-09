@@ -1,8 +1,9 @@
 //! Adding to Sonarr and Radarr from the search field: a moment after typing
 //! stops, each set-up app is asked for shows or movies by that name; the
 //! search results end with them. Add… opens the choices (root folder,
-//! quality profile, what to monitor, whether to search now), filled in the
-//! way the library already files such things.
+//! quality profile, what to monitor, whether to search now or, for a movie
+//! not out yet, be told when it is), filled in the way the library already
+//! files such things.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,6 +18,7 @@ use gpui::{
 use super::{Pages, fnv, noun, subject};
 use crate::arr::connections::{ConnectedApp, Id};
 use crate::arr::{AddOptions, Candidate, Kind, Monitor, Setup};
+use crate::shell::radarr::MovieKey;
 use crate::shell::widgets::{self, Choices, chips};
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT};
 
@@ -54,6 +56,9 @@ struct AddForm {
     key: ResultKey,
     /// None until the app's folders are known.
     options: Option<AddOptions>,
+    /// Watch the movie once it's added: it isn't out yet, so a search
+    /// would find nothing.
+    notify: bool,
     sending: bool,
     error: Option<SharedString>,
 }
@@ -437,14 +442,16 @@ impl Pages {
         let Some(profile) = setup.profile_for(root) else {
             return;
         };
+        let coming = key.app.kind == Kind::Radarr && candidate.coming();
         let options = AddOptions {
             root,
             profile,
             monitor: Monitor::All,
-            search: true,
+            search: !coming,
         };
         if let Some(form) = &mut self.finder.form {
             form.options = Some(options);
+            form.notify = coming;
         }
     }
 
@@ -455,6 +462,7 @@ impl Pages {
             self.finder.form = Some(AddForm {
                 key,
                 options: None,
+                notify: false,
                 sending: false,
                 error: None,
             });
@@ -499,8 +507,10 @@ impl Pages {
         cx.notify();
         let kind = key.app.kind;
         let search = options.search && !(kind == Kind::Sonarr && options.monitor == Monitor::None);
+        let notify = kind == Kind::Radarr && self.finder.form.as_ref().is_some_and(|f| f.notify);
         cx.spawn(async move |this, cx| {
             let title = candidate.title.clone();
+            let watched = title.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move { client.add(&setup, &candidate, &options) })
@@ -515,6 +525,18 @@ impl Pages {
                             && let Some(c) = found.iter_mut().find(|c| c.key == key.key)
                         {
                             c.existing = Some(id);
+                        }
+                        // Its page, if open, knows it's there now too.
+                        if let Some(c) = this.finder.opened.get_mut(&key) {
+                            c.existing = Some(id);
+                        }
+                        if notify {
+                            let movie = MovieKey {
+                                server: key.app.server,
+                                movie: id,
+                            };
+                            let movies = this.movies.clone();
+                            movies.update(cx, |m, cx| m.watch_movie(movie, watched, cx));
                         }
                         // Its download shows up there soon, and it's on
                         // the app's page now.
@@ -697,23 +719,33 @@ impl Pages {
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.open_target(&target, cx)),
                 )
                 .into_any_element()
-        } else if let Some(&searching) = self.finder.added.get(&key) {
+        } else if let Some(id) = candidate.existing {
+            let watching = kind == Kind::Radarr && {
+                let movie = MovieKey { server, movie: id };
+                self.movies.read(cx).watch(movie).is_some()
+            };
+            let (text, color) = match self.finder.added.get(&key) {
+                Some(_) if watching => ("Added ✓ · you'll hear when it's out".to_string(), ADDED),
+                Some(true) => (format!("Added ✓ · {} is searching", kind.name()), ADDED),
+                Some(false) => ("Added ✓".to_string(), ADDED),
+                None => (format!("In {}", kind.name()), MUTED),
+            };
+            // Its page there: its downloads, and a movie's watch.
             div()
+                .id(SharedString::from(format!(
+                    "tracked-{}-{}",
+                    kind.name(),
+                    candidate.key
+                )))
                 .flex_none()
                 .text_sm()
-                .text_color(rgb(ADDED))
-                .child(if searching {
-                    format!("Added ✓ · {} is searching", kind.name())
-                } else {
-                    "Added ✓".to_string()
-                })
-                .into_any_element()
-        } else if candidate.existing.is_some() {
-            div()
-                .flex_none()
-                .text_sm()
-                .text_color(rgb(MUTED))
-                .child(format!("In {}", kind.name()))
+                .text_color(rgb(color))
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(TEXT)))
+                .child(format!("{text} ›"))
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.open_tracked(app, id, cx)),
+                )
                 .into_any_element()
         } else {
             let open = self.finder.form.as_ref().is_some_and(|f| f.key == key);
@@ -761,7 +793,9 @@ impl Pages {
                 ERROR,
             )]);
         };
-        let mut children = self.add_choices(&setup, options, candidate.is_anime(), cx);
+        let coming = kind == Kind::Radarr && candidate.coming();
+        let notify = coming.then_some(form.notify);
+        let mut children = self.add_choices(&setup, options, candidate.is_anime(), notify, cx);
         if let Some(error) = &form.error {
             children.push(note(error.to_string(), ERROR));
         }
@@ -795,12 +829,14 @@ impl Pages {
     }
 
     /// The form's choices: the folder (and why that one), the quality
-    /// profile, what to monitor, and whether to search now.
+    /// profile, what to monitor, and whether to search now; for a movie
+    /// not out yet, whether to be told when it is (`notify`).
     fn add_choices(
         &self,
         setup: &Setup,
         options: &AddOptions,
         anime: bool,
+        notify: Option<bool>,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let kind = setup.kind;
@@ -856,7 +892,22 @@ impl Pages {
             ));
         }
         let can_search = !(kind == Kind::Sonarr && options.monitor == Monitor::None);
-        if can_search {
+        if let Some(notify) = notify {
+            // Radarr gets it by itself once it's out.
+            let then = vec![
+                ("Notify me when it's out".into(), notify),
+                ("Just add it".into(), !notify),
+            ];
+            children.push(chips(
+                choices("add-notify", "Then", then),
+                cx,
+                |this: &mut Self, i| {
+                    if let Some(form) = &mut this.finder.form {
+                        form.notify = i == 0;
+                    }
+                },
+            ));
+        } else if can_search {
             let then = vec![
                 ("Start searching now".into(), options.search),
                 ("Just add it".into(), !options.search),
@@ -916,6 +967,7 @@ mod tests {
                 key: 7,
             },
             options: None,
+            notify: false,
             sending: false,
             error: None,
         });

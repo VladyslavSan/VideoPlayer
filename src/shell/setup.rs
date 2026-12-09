@@ -10,7 +10,7 @@ use super::cards::Cards;
 use super::page_motion::Motion;
 use super::playback::NowPlaying;
 use super::settings::{self, Settings};
-use super::{Shell, arr, browse, downloads, sonarr};
+use super::{Shell, arr, browse, downloads, radarr, sonarr};
 use crate::arr::connections::Connections;
 use crate::arr::downloads::Downloads;
 use crate::library::{Library, Profile};
@@ -21,6 +21,7 @@ pub(super) struct Models {
     pub connections: Entity<Connections>,
     pub downloads: Entity<Downloads>,
     pub shows: Entity<sonarr::Shows>,
+    pub movies: Entity<radarr::Movies>,
 }
 
 impl Models {
@@ -37,13 +38,16 @@ impl Models {
         let downloads = cx.new(|cx| Downloads::new(connections.clone(), library.clone(), cx));
         cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
         let db = profile.db.clone();
-        let shows = cx.new(|_| sonarr::Shows::new(connections.clone(), db));
+        let shows = cx.new(|_| sonarr::Shows::new(connections.clone(), db.clone()));
         cx.observe(&shows, |_, _, cx| cx.notify()).detach();
+        let movies = cx.new(|_| radarr::Movies::new(connections.clone(), db));
+        cx.observe(&movies, |_, _, cx| cx.notify()).detach();
         Self {
             library,
             connections,
             downloads,
             shows,
+            movies,
         }
     }
 }
@@ -83,6 +87,7 @@ impl Parts {
             connections: self.models.connections.clone(),
             downloads: self.models.downloads.clone(),
             shows: self.models.shows.clone(),
+            movies: self.models.movies.clone(),
             motion: self.motion.clone(),
             cards: self.cards.clone(),
         };

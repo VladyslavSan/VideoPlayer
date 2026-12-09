@@ -26,10 +26,11 @@ mod watch_drawing;
 mod watching;
 
 pub(super) use drawing::Drawing;
-pub(super) use release_order::ReleaseChoices;
+pub(super) use release_order::{ReleaseChoices, short_indexer};
+pub(super) use releases::{Chip, ChipWas, chip_row, note};
 use releases::{Rearranged, ReleasePanel};
 use status::Request;
-pub(super) use watch::{CheckEvery, SeasonWatch};
+pub(super) use watch::{CheckEvery, SeasonWatch, indexer_names};
 pub(super) use watching::WatchOpened;
 
 /// How often an open show page asks again while something downloads.

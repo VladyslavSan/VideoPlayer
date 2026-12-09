@@ -1,5 +1,5 @@
-//! The sidebar beside the library's pages: Home, Downloads, then each
-//! source with its libraries and its Sonarr and Radarr. A click picks the
+//! The sidebar beside the library's pages: Home, Downloads, Waiting For,
+//! then each source with its libraries and its Sonarr and Radarr. A click picks the
 //! tab; a show's or a movie's page counts as the tab it was opened from.
 
 use gpui::{
@@ -170,6 +170,13 @@ impl Shell {
         let mut lines = vec![self.tab_line(home, cx)];
         if !self.apps.connected_ids().is_empty() {
             lines.push(self.downloads_line(cx));
+            let waiting = Line {
+                id: "side-waiting".into(),
+                label: "Waiting For".into(),
+                screen: Screen::Waiting,
+                level: Level::Heading,
+            };
+            lines.push(self.tab_line(waiting, cx));
         }
         let catalog = self.library.read(cx).catalog();
         for source in browse::sources(&catalog) {
