@@ -160,7 +160,7 @@ impl Shows {
             server,
             series: found.series,
             season,
-            preferred: self.state.release_choices.starred.clone(),
+            preferred: Preferences::of(&self.db).release_choices().starred,
             heard: Heard {
                 last_airs: found.last_airs.get(&season).copied(),
                 ..Heard::default()

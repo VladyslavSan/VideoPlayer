@@ -53,7 +53,8 @@ pub(super) struct EpisodeCards<'a, V> {
 
 /// What Sonarr says about a season, and what can be asked of it.
 pub(super) struct SonarrSay {
-    pub status: String,
+    /// None: it has nothing to say but its buttons.
+    pub status: Option<String>,
     pub color: u32,
     pub buttons: Vec<AnyElement>,
     /// The season's release list, when open.
@@ -115,7 +116,7 @@ pub(super) fn block<V: 'static>(
     let foldable = have || counts.listed > 0;
     let open = foldable && host.seasons.is_open(show, number);
     let (status, buttons, panel) = match sonarr {
-        Some(say) => (Some((say.status, say.color)), say.buttons, say.panel),
+        Some(say) => (say.status.map(|s| (s, say.color)), say.buttons, say.panel),
         None => (None, Vec::new(), None),
     };
     let row = Row {

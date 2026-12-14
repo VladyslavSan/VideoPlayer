@@ -1,7 +1,8 @@
 //! A movie's page, and what the servers know beyond the library for it and
 //! for show pages: overview, genres, ratings, stream names and a large
 //! backdrop, asked for when the page opens. Local files show what the
-//! library knows.
+//! library knows. A movie its server's Radarr has can have its release
+//! replaced (Choose Release).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use super::{Event, Pages, StartAt};
 use crate::jellyfin::Client;
 use crate::library::{Item, Source};
 use crate::shell::details::{self, Details, Hero, Overview, format_runtime};
+use crate::shell::radarr::{self, Found, MovieKey};
 use crate::shell::{MUTED, widgets};
 
 /// Width of the backdrop downloaded for a details page.
@@ -146,9 +148,43 @@ impl Pages {
         cx.emit(Event::DetailsOpened { key: key.clone() });
         let item = self.catalog.item(&key).cloned();
         if let Some(item) = item {
-            self.load_details(key, &item, Subject::Item, cx);
+            self.load_details(key.clone(), &item, Subject::Item, cx);
         }
+        // Fresh each time the page opens (once its TMDB id is known).
+        self.load_radarr(&key, cx);
         cx.notify();
+    }
+
+    /// Asks the movie's server's Radarr for it, once its TMDB id is known.
+    fn load_radarr(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(Source::Jellyfin { server, .. }) = self.catalog.item(key).map(|i| &i.source)
+        else {
+            return;
+        };
+        let server = *server;
+        let Some(tmdb) = self.details.get(key).and_then(|d| d.tmdb.clone()) else {
+            return;
+        };
+        self.movies
+            .update(cx, |movies, cx| movies.find(server, tmdb, cx));
+    }
+
+    /// The movie in its server's Radarr, once found there.
+    fn in_radarr(&self, item: &Item, cx: &Context<Self>) -> Option<(MovieKey, bool)> {
+        let Source::Jellyfin { server, .. } = &item.source else {
+            return None;
+        };
+        let tmdb = self.details.get(&item.key())?.tmdb.clone()?;
+        match self.movies.read(cx).found(*server, &tmdb)? {
+            Found::Ready { movie, file } => Some((
+                MovieKey {
+                    server: *server,
+                    movie,
+                },
+                file,
+            )),
+            Found::Asking | Found::Absent => None,
+        }
     }
 
     /// Asks the item's server for the details of `subject`, kept under
@@ -203,9 +239,12 @@ impl Pages {
             .ok();
         let loaded = details.is_some();
         self.details.finish(key.clone(), details);
-        // A show's page can now find it in Sonarr.
-        if loaded && let Some(show) = key.strip_prefix("show:") {
-            self.load_sonarr(show.to_string(), cx);
+        // A show's page can now find it in Sonarr, a movie's in Radarr.
+        if loaded {
+            match key.strip_prefix("show:") {
+                Some(show) => self.load_sonarr(show.to_string(), cx),
+                None => self.load_radarr(&key, cx),
+            }
         }
         cx.notify();
     }
@@ -244,6 +283,15 @@ impl Pages {
         };
         let mut page = vec![details::hero(&self.motion, hero)];
         page.push(self.details_buttons(item, cx));
+        let radarr = self.in_radarr(item, cx);
+        if let Some((movie, _)) = radarr {
+            page.push(radarr::choosing::release_area(
+                &self.releases,
+                movie,
+                &self.motion,
+                cx,
+            ));
+        }
         let about = Overview {
             details,
             loading: self.details.is_loading(key),
@@ -269,11 +317,25 @@ impl Pages {
         page
     }
 
-    /// A movie's buttons: play (or resume), start over, mark watched.
+    /// A movie's buttons: play (or resume), start over, mark watched, and
+    /// once Radarr has it, Choose Release (fading in).
     fn details_buttons(&self, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let (play_key, restart_key, watched_key) = (item.key(), item.key(), item.key());
         let resume = item.progress().is_some();
         let watched = item.watched;
+        let choose = self.in_radarr(item, cx).map(|(movie, file)| {
+            let button = radarr::choosing::choose_button(
+                &self.movies,
+                &self.releases,
+                movie,
+                &item.title,
+                file,
+                &self.motion,
+                cx,
+            );
+            let id = format!("details-choose-{}-{}", movie.server, movie.movie);
+            self.motion.arriving(id, div().flex_none().child(button))
+        });
         div()
             .flex()
             .items_center()
@@ -305,6 +367,7 @@ impl Pages {
                     this.mark_watched(std::slice::from_ref(&watched_key), !watched, cx)
                 },
             ))
+            .children(choose)
             .into_any_element()
     }
 }

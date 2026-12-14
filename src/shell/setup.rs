@@ -9,6 +9,8 @@ use gpui::{AppContext as _, Context, Entity, FocusHandle, Window};
 use super::cards::Cards;
 use super::page_motion::Motion;
 use super::playback::NowPlaying;
+use super::releases::Releases;
+use super::replacing::Replacements;
 use super::settings::{self, Settings};
 use super::{Shell, arr, browse, downloads, radarr, sonarr};
 use crate::arr::connections::Connections;
@@ -22,6 +24,8 @@ pub(super) struct Models {
     pub downloads: Entity<Downloads>,
     pub shows: Entity<sonarr::Shows>,
     pub movies: Entity<radarr::Movies>,
+    pub releases: Entity<Releases>,
+    pub replacements: Entity<Replacements>,
 }
 
 impl Models {
@@ -38,7 +42,12 @@ impl Models {
         let downloads = cx.new(|cx| Downloads::new(connections.clone(), library.clone(), cx));
         cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
         let db = profile.db.clone();
-        let shows = cx.new(|_| sonarr::Shows::new(connections.clone(), db.clone()));
+        let replacements = cx.new(|_| Replacements::new(connections.clone(), db.clone()));
+        cx.observe(&replacements, |_, _, cx| cx.notify()).detach();
+        let releases = cx.new(|_| Releases::new(db.clone(), replacements.clone()));
+        cx.observe(&releases, |_, _, cx| cx.notify()).detach();
+        let shows =
+            cx.new(|cx| sonarr::Shows::new(connections.clone(), db.clone(), releases.clone(), cx));
         cx.observe(&shows, |_, _, cx| cx.notify()).detach();
         let movies = cx.new(|_| radarr::Movies::new(connections.clone(), db));
         cx.observe(&movies, |_, _, cx| cx.notify()).detach();
@@ -48,6 +57,8 @@ impl Models {
             downloads,
             shows,
             movies,
+            releases,
+            replacements,
         }
     }
 }
@@ -88,6 +99,7 @@ impl Parts {
             downloads: self.models.downloads.clone(),
             shows: self.models.shows.clone(),
             movies: self.models.movies.clone(),
+            releases: self.models.releases.clone(),
             motion: self.motion.clone(),
             cards: self.cards.clone(),
         };
@@ -107,6 +119,8 @@ impl Parts {
             profile: self.profile.clone(),
             library: self.models.library.clone(),
             shows: self.models.shows.clone(),
+            movies: self.models.movies.clone(),
+            releases: self.models.releases.clone(),
             motion: self.motion.clone(),
             cards: self.cards.clone(),
         };

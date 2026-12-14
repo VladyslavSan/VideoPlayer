@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use super::release_order::short_indexer;
 use crate::arr::{self, Release};
 use crate::notify::Notice;
+use crate::shell::releases::short_indexer;
 
 /// How often a finished season is brought up again.
 const REMIND_EVERY: i64 = 24 * 60 * 60;

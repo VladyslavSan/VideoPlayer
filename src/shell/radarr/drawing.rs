@@ -11,7 +11,7 @@ use gpui::{
 use super::{MovieKey, MovieWatch, Movies};
 use crate::motion::APPEAR;
 use crate::shell::page_motion::Motion;
-use crate::shell::sonarr::{Chip, ChipWas, chip_row, note, short_indexer};
+use crate::shell::releases::{Chip, ChipWas, chip_row, note, short_indexer};
 use crate::shell::{MUTED, TEXT, widgets};
 
 /// Whether something stopped at `at` has faded out.

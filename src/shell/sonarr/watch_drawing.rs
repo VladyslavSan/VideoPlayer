@@ -6,12 +6,12 @@ use std::time::Instant;
 
 use gpui::{AnyElement, ClickEvent, Context, FontWeight, SharedString, div, prelude::*, rgb};
 
-use super::releases::{Chip, ChipWas, chip_row, note};
 use super::watch::SeasonWatch;
-use super::{Drawing, SeasonKey, release_order};
+use super::{Drawing, SeasonKey};
 use crate::arr::SeasonSummary;
 use crate::motion::APPEAR;
 use crate::shell::page_motion::Motion;
+use crate::shell::releases::{Chip, ChipWas, chip_row, note, short_indexer};
 use crate::shell::{MUTED, TEXT, widgets};
 
 /// A watch as drawn: going on, or just stopped and fading out.
@@ -159,7 +159,7 @@ impl Drawing {
                     content: div()
                         .px_3()
                         .py_1()
-                        .child(release_order::short_indexer(&name).to_string())
+                        .child(short_indexer(&name).to_string())
                         .into_any_element(),
                     on: watch.preferred.contains(&name),
                     was,

@@ -75,7 +75,20 @@ pub(super) fn action_button<V: 'static>(
         .into_any_element()
 }
 
-fn pill(id: ElementId, label: SharedString, weight: Weight) -> gpui::Stateful<gpui::Div> {
+/// A page's plain button showing `content` (text that changes in place,
+/// say).
+pub(super) fn action_button_with<V: 'static>(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    cx: &mut Context<V>,
+    action: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) -> AnyElement {
+    pill(id.into(), content, Weight::Plain)
+        .on_click(cx.listener(move |view, _: &ClickEvent, window, cx| action(view, window, cx)))
+        .into_any_element()
+}
+
+fn pill(id: ElementId, content: impl IntoElement, weight: Weight) -> gpui::Stateful<gpui::Div> {
     let (background, text) = match weight {
         Weight::Primary => (0xf4f5f7ff, 0x101218),
         Weight::Plain => (0xffffff1f, TEXT),
@@ -90,7 +103,7 @@ fn pill(id: ElementId, label: SharedString, weight: Weight) -> gpui::Stateful<gp
         .bg(rgba(background))
         .text_color(rgb(text))
         .hover(|s| s.opacity(0.85))
-        .child(label)
+        .child(content)
 }
 
 /// A text input under its label.

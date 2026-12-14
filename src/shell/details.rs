@@ -30,6 +30,8 @@ pub struct Details {
     pub backdrop: Option<PathBuf>,
     /// The TVDB id, which links a show to Sonarr.
     pub tvdb: Option<String>,
+    /// The TMDB id, which links a movie to Radarr.
+    pub tmdb: Option<String>,
 }
 
 impl Details {
@@ -44,13 +46,19 @@ impl Details {
             audio: info.streams("Audio"),
             subtitles: info.streams("Subtitle"),
             backdrop,
-            tvdb: info
-                .provider_ids
-                .iter()
-                .find(|(k, v)| k.eq_ignore_ascii_case("Tvdb") && !v.trim().is_empty())
-                .map(|(_, v)| v.trim().to_string()),
+            tvdb: provider_id(info, "Tvdb"),
+            tmdb: provider_id(info, "Tmdb"),
         }
     }
+}
+
+/// An id from another site ("Tvdb", "Tmdb"); the key's case varies
+/// between Jellyfin versions.
+fn provider_id(info: &ItemInfo, site: &str) -> Option<String> {
+    info.provider_ids
+        .iter()
+        .find(|(k, v)| k.eq_ignore_ascii_case(site) && !v.trim().is_empty())
+        .map(|(_, v)| v.trim().to_string())
 }
 
 /// `1 h 42 min`, or `42 min`.

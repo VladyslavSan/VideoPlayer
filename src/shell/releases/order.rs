@@ -1,5 +1,5 @@
-//! How a season's release list is arranged: the sort picked, starred
-//! indexers first, Sonarr's rejects shown or not, and one indexer or all.
+//! How a release list is arranged: the sort picked, starred indexers
+//! first, the app's rejects shown or not, and one indexer or all.
 //! The choices are remembered between lists and runs.
 
 use std::cmp::Ordering;
@@ -13,9 +13,10 @@ use crate::arr::Release;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::shell) enum SortBy {
-    /// As Sonarr ranks them for its quality profile.
+    /// As Sonarr or Radarr rank them for the quality profile.
     #[default]
-    Sonarr,
+    #[serde(rename = "sonarr")]
+    App,
     Seeders,
     Size,
     /// Resolution, then source, regardless of the profile.
@@ -26,20 +27,21 @@ pub(in crate::shell) enum SortBy {
 
 impl SortBy {
     pub(super) const ALL: [SortBy; 5] = [
-        SortBy::Sonarr,
+        SortBy::App,
         SortBy::Seeders,
         SortBy::Size,
         SortBy::Quality,
         SortBy::Age,
     ];
 
-    pub(super) fn label(self) -> &'static str {
+    /// Its chip's label; `app` is "Sonarr" or "Radarr".
+    pub(super) fn label(self, app: &str) -> String {
         match self {
-            SortBy::Sonarr => "Sonarr's order",
-            SortBy::Seeders => "Seeders",
-            SortBy::Size => "Size",
-            SortBy::Quality => "Quality",
-            SortBy::Age => "Age",
+            SortBy::App => format!("{app}'s order"),
+            SortBy::Seeders => "Seeders".into(),
+            SortBy::Size => "Size".into(),
+            SortBy::Quality => "Quality".into(),
+            SortBy::Age => "Age".into(),
         }
     }
 }
@@ -53,7 +55,7 @@ pub(in crate::shell) struct ReleaseChoices {
     pub smallest_first: bool,
     /// Indexers (by name) whose releases come before all others.
     pub starred: BTreeSet<String>,
-    /// Lists the releases Sonarr would reject too.
+    /// Lists the releases the app would reject too.
     pub show_rejected: bool,
 }
 
@@ -81,41 +83,41 @@ impl ReleaseChoices {
     }
 
     /// The label of `sort`'s chip: Size says which way it goes.
-    pub(super) fn sort_label(&self, sort: SortBy) -> String {
+    pub(super) fn sort_label(&self, sort: SortBy, app: &str) -> String {
         match sort {
             SortBy::Size if self.smallest_first => "Size ↑".into(),
             SortBy::Size => "Size ↓".into(),
-            _ => sort.label().into(),
+            _ => sort.label(app),
         }
     }
 
-    /// Whether `releases` are listed with the ones Sonarr would reject:
+    /// Whether `releases` are listed with the ones the app would reject:
     /// when asked, or when it would reject them all.
     fn lists_rejected(&self, releases: &[Release]) -> bool {
         self.show_rejected || !releases.iter().any(|r| r.approved)
     }
 
     fn compare(&self, a: &Release, b: &Release) -> Ordering {
-        let by_sonarr = || sonarr_rank(a).cmp(&sonarr_rank(b));
+        let by_app = || app_rank(a).cmp(&app_rank(b));
         let by_seeders = || b.seeders.unwrap_or(-1).cmp(&a.seeders.unwrap_or(-1));
         match self.sort {
-            SortBy::Sonarr => by_sonarr(),
-            SortBy::Seeders => by_seeders().then_with(by_sonarr),
-            SortBy::Size if self.smallest_first => a.size.cmp(&b.size).then_with(by_sonarr),
-            SortBy::Size => b.size.cmp(&a.size).then_with(by_sonarr),
+            SortBy::App => by_app(),
+            SortBy::Seeders => by_seeders().then_with(by_app),
+            SortBy::Size if self.smallest_first => a.size.cmp(&b.size).then_with(by_app),
+            SortBy::Size => b.size.cmp(&a.size).then_with(by_app),
             SortBy::Quality => (b.resolution(), b.source_rank())
                 .cmp(&(a.resolution(), a.source_rank()))
                 .then_with(by_seeders),
             SortBy::Age => {
                 let age = |r: &Release| r.age_hours.unwrap_or(f64::INFINITY);
-                age(a).total_cmp(&age(b)).then_with(by_sonarr)
+                age(a).total_cmp(&age(b)).then_with(by_app)
             }
         }
     }
 }
 
-/// Sonarr's own ranking: the ones it would take first, by its weight.
-fn sonarr_rank(release: &Release) -> (bool, i64) {
+/// The app's own ranking: the ones it would take first, by its weight.
+fn app_rank(release: &Release) -> (bool, i64) {
     (
         !release.approved,
         release.release_weight.unwrap_or(i64::MAX),
@@ -172,12 +174,12 @@ pub(in crate::shell) fn short_indexer(name: &str) -> &str {
     short
 }
 
-/// What Sonarr itself would grab: the best release it would take.
-pub(super) fn sonarr_pick(releases: &[Release]) -> Option<&str> {
+/// What the app itself would grab: the best release it would take.
+pub(super) fn app_pick(releases: &[Release]) -> Option<&str> {
     releases
         .iter()
         .filter(|r| r.approved)
-        .min_by_key(|r| sonarr_rank(r))
+        .min_by_key(|r| app_rank(r))
         .map(|r| r.guid.as_str())
 }
 
@@ -287,9 +289,9 @@ mod tests {
     fn picking_size_again_turns_it_around() {
         let mut choices = ReleaseChoices::default();
         choices.pick_sort(SortBy::Size);
-        assert_eq!(choices.sort_label(SortBy::Size), "Size ↓");
+        assert_eq!(choices.sort_label(SortBy::Size, "Sonarr"), "Size ↓");
         choices.pick_sort(SortBy::Size);
-        assert_eq!(choices.sort_label(SortBy::Size), "Size ↑");
+        assert_eq!(choices.sort_label(SortBy::Size, "Sonarr"), "Size ↑");
         // Another sort keeps the direction for when Size is picked again.
         choices.pick_sort(SortBy::Age);
         assert!(choices.smallest_first);
@@ -363,11 +365,11 @@ mod tests {
     #[test]
     fn sonarr_s_pick_is_its_best_approved_release() {
         let mut releases = found();
-        assert_eq!(sonarr_pick(&releases), Some("pick"));
+        assert_eq!(app_pick(&releases), Some("pick"));
         releases.reverse();
-        assert_eq!(sonarr_pick(&releases), Some("pick"));
+        assert_eq!(app_pick(&releases), Some("pick"));
         releases.retain(|r| !r.approved);
-        assert_eq!(sonarr_pick(&releases), None);
+        assert_eq!(app_pick(&releases), None);
     }
 
     #[test]

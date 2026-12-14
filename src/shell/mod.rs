@@ -12,9 +12,9 @@ use gpui::{
     rgb,
 };
 
-use crate::arr::Kind;
 use crate::arr::connections::{Apps, Id};
 use crate::arr::downloads::Downloads;
+use crate::arr::{Kind, Target};
 use crate::library::{Library, Paths, Profile};
 use crate::ui::text_input::TextInput;
 
@@ -33,6 +33,8 @@ mod playback;
 mod posters;
 mod preferences;
 mod radarr;
+mod releases;
+mod replacing;
 mod season_block;
 mod seasons;
 mod settings;
@@ -113,6 +115,8 @@ pub struct Shell {
     shows: Entity<sonarr::Shows>,
     /// The movies watched in Radarr until they're out.
     movies: Entity<radarr::Movies>,
+    /// Releases picked to replace what's downloaded, followed until done.
+    replacements: Entity<replacing::Replacements>,
     /// What Sonarr and Radarr are downloading, kept current.
     downloads: Entity<Downloads>,
     /// The library's own pages.
@@ -178,6 +182,7 @@ impl Shell {
             library: models.library,
             shows: models.shows,
             movies: models.movies,
+            replacements: models.replacements,
             downloads: models.downloads,
             navigation: Navigation::new(),
             search,
@@ -243,8 +248,9 @@ impl Shell {
         .detach();
     }
 
-    /// Starts checking the watched seasons and movies; a click on one's
-    /// notification brings the window up on its show or movie.
+    /// Starts checking the watched seasons and movies, and following the
+    /// replacements; a click on one's notification brings the window up on
+    /// its show or movie.
     fn keep_watch(&self, window: &mut Window, cx: &mut Context<Self>) {
         cx.subscribe_in(
             &self.shows,
@@ -271,6 +277,24 @@ impl Shell {
         )
         .detach();
         self.movies.update(cx, |movies, cx| movies.keep_watch(cx));
+        cx.subscribe_in(
+            &self.replacements,
+            window,
+            |this, _, opened: &replacing::Opened, window, cx| {
+                if !crate::test_window::enabled() {
+                    window.activate_window();
+                }
+                match opened.target {
+                    Target::Movie { movie } => this.open_movie(opened.server, movie, cx),
+                    Target::Season { series, .. } => {
+                        this.open_watched(&sonarr::tracked_show(opened.server, series), cx)
+                    }
+                }
+            },
+        )
+        .detach();
+        self.replacements
+            .update(cx, |replacements, cx| replacements.keep_checking(cx));
     }
 
     /// Shows the page of a movie that the server's Radarr tracks.

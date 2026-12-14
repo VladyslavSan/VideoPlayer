@@ -12,8 +12,9 @@ use super::cards::Cards;
 use super::navigation::Screen;
 use super::page_motion::Motion;
 use super::playback::StartAt;
+use super::releases::Releases;
 use super::seasons::Seasons;
-use super::sonarr;
+use super::{radarr, sonarr};
 use crate::arr::downloads::Target;
 use crate::jellyfin::Client;
 use crate::library::{Catalog, Item, Library, Profile};
@@ -59,6 +60,8 @@ pub(super) struct Shared {
     pub profile: Profile,
     pub library: Entity<Library>,
     pub shows: Entity<sonarr::Shows>,
+    pub movies: Entity<radarr::Movies>,
+    pub releases: Entity<Releases>,
     pub motion: Rc<Motion>,
     pub cards: Rc<Cards>,
 }
@@ -77,6 +80,10 @@ pub(super) struct Pages {
     catalog: Arc<Catalog>,
     /// What Sonarr says about shows, and what was asked of it for them.
     shows: Entity<sonarr::Shows>,
+    /// Where movies are in Radarr.
+    movies: Entity<radarr::Movies>,
+    /// The movies' release lists.
+    releases: Entity<Releases>,
     motion: Rc<Motion>,
     cards: Rc<Cards>,
     /// The seasons open on show pages, and their folding.
@@ -96,6 +103,8 @@ impl Pages {
             profile,
             library,
             shows,
+            movies,
+            releases,
             motion,
             cards,
         } = shared;
@@ -105,11 +114,17 @@ impl Pages {
         })
         .detach();
         cx.observe(&shows, |_, _, cx| cx.notify()).detach();
+        cx.observe(&movies, |_, _, cx| cx.notify()).detach();
+        cx.observe(&releases, |_, _, cx| cx.notify()).detach();
+        let replacements = releases.read(cx).replacements().clone();
+        cx.observe(&replacements, |_, _, cx| cx.notify()).detach();
         Self {
             profile,
             catalog: library.read(cx).catalog(),
             library,
             shows,
+            movies,
+            releases,
             motion,
             cards,
             seasons: Seasons::new(),

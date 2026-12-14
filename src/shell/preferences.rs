@@ -4,7 +4,9 @@
 
 use super::posters::{DIMMEST, Light};
 use super::radarr::MovieWatch;
-use super::sonarr::{CheckEvery, ReleaseChoices, SeasonWatch};
+use super::releases::ReleaseChoices;
+use super::sonarr::{CheckEvery, SeasonWatch};
+use crate::arr::Replacement;
 use crate::jellyfin::Quality;
 use crate::library::Db;
 use crate::player::controls::Controls;
@@ -19,7 +21,7 @@ const MEDIA_SKIP_BUTTONS: &str = "media_skip_buttons";
 const SOUND_ON: &str = "night_mode";
 /// Which sound filter is picked, and the custom tunings (`SoundSettings`, as JSON).
 const SOUND_SETTINGS: &str = "night_mode_profiles";
-/// How Sonarr's release lists are arranged (`ReleaseChoices`, as JSON).
+/// How release lists are arranged (`ReleaseChoices`, as JSON).
 const RELEASE_LIST: &str = "release_list";
 /// The seasons being watched until they're complete (`SeasonWatch`es, as JSON).
 const SEASON_WATCHES: &str = "season_watches";
@@ -27,6 +29,9 @@ const SEASON_WATCHES: &str = "season_watches";
 const WATCH_CHECKS: &str = "season_watch_checks";
 /// The movies watched until they're out (`MovieWatch`es, as JSON).
 const MOVIE_WATCHES: &str = "movie_watches";
+/// Releases picked to replace what's downloaded, followed until they have
+/// (`Replacement`s, as JSON).
+const REPLACEMENTS: &str = "replacements";
 const POSTER_REST: &str = "poster_brightness";
 const POSTER_LIT: &str = "poster_hover_brightness";
 /// Poster brightness at rest and lit, as fractions of the picture's own.
@@ -128,7 +133,7 @@ impl<'a> Preferences<'a> {
         }
     }
 
-    /// How Sonarr's release lists are arranged.
+    /// How release lists are arranged.
     pub(super) fn release_choices(self) -> ReleaseChoices {
         self.text(RELEASE_LIST)
             .map(|json| ReleaseChoices::from_json(&json))
@@ -168,6 +173,21 @@ impl<'a> Preferences<'a> {
         let json = serde_json::to_string(watches).unwrap_or_default();
         if let Err(e) = self.db.set_setting(MOVIE_WATCHES, &json) {
             eprintln!("[settings] saving the watched movies: {e:#}");
+        }
+    }
+
+    /// The replacements under way; none if what was saved can't be read.
+    pub(super) fn replacements(self) -> Vec<Replacement> {
+        let saved = self.text(REPLACEMENTS);
+        saved
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn set_replacements(self, replacements: &[Replacement]) {
+        let json = serde_json::to_string(replacements).unwrap_or_default();
+        if let Err(e) = self.db.set_setting(REPLACEMENTS, &json) {
+            eprintln!("[settings] saving the replacements: {e:#}");
         }
     }
 

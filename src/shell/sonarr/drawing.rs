@@ -6,13 +6,15 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use gpui::{AnyElement, App, Context, Entity, SharedString, div, prelude::*, rgb};
+use gpui::{AnyElement, App, Context, Entity, SharedString, div, prelude::*, px, rgb};
 
 use super::{Answer, SeasonKey, Shows, State, status};
 use crate::arr::connections::{Apps, Id};
 use crate::arr::{self, Kind, SeasonSummary};
 use crate::shell::episode_list::EpisodeLine;
 use crate::shell::page_motion::Motion;
+use crate::shell::releases::{self, ListKey};
+use crate::shell::replacing::Replacements;
 use crate::shell::season_block::SonarrSay;
 use crate::shell::{ERROR, MUTED, widgets};
 
@@ -21,6 +23,10 @@ pub(in crate::shell) struct Drawing {
     pub(super) shows: Entity<Shows>,
     pub(super) state: Rc<State>,
     apps: Rc<Apps>,
+    /// The seasons' release lists.
+    lists: releases::Drawing,
+    /// Where the seasons being replaced are followed.
+    replacements: Entity<Replacements>,
 }
 
 impl Drawing {
@@ -30,6 +36,8 @@ impl Drawing {
             shows: shows.clone(),
             state: model.state.clone(),
             apps: model.connections.read(cx).apps(),
+            lists: releases::Drawing::of(&model.releases, cx),
+            replacements: model.releases.read(cx).replacements().clone(),
         }
     }
 
@@ -86,6 +94,30 @@ impl Drawing {
         }
     }
 
+    /// A library season Sonarr has nothing to say about but what it has:
+    /// its buttons (Choose Release, to replace it) and their lists, without
+    /// words.
+    pub(in crate::shell) fn quiet_season<V: 'static>(
+        &self,
+        show: &str,
+        number: u16,
+        motion: &Motion,
+        cx: &mut Context<V>,
+    ) -> Option<SonarrSay> {
+        if !self.has_sonarr(show) {
+            return None;
+        }
+        let season = self
+            .all_seasons(show)
+            .into_iter()
+            .find(|s| s.number == u32::from(number))?;
+        let say = self.season_say(show, season, motion, cx);
+        Some(SonarrSay {
+            status: None,
+            ..say
+        })
+    }
+
     /// Lines under the season list: Sonarr's state, and the next air date.
     pub(in crate::shell) fn notes(&self, show: &str, motion: &Motion) -> Vec<AnyElement> {
         if !self.has_sonarr(show) {
@@ -122,6 +154,25 @@ impl Drawing {
         }
     }
 
+    /// Where replacing the season's episodes is at, while it goes on.
+    fn replacing_note<V: 'static>(
+        &self,
+        show: &str,
+        season: u32,
+        motion: &Motion,
+        cx: &Context<V>,
+    ) -> Option<AnyElement> {
+        let (server, _) = self.state.series(show)?;
+        let Some(Answer::Ready(found)) = self.state.answers.get(show) else {
+            return None;
+        };
+        let target = arr::Target::Season {
+            series: found.series,
+            season,
+        };
+        self.replacements.read(cx).note(server, target, motion)
+    }
+
     /// A season's row as Sonarr has it: words, colour, buttons (Choose
     /// Release, Download, Notify) and its watch and release list.
     pub(in crate::shell) fn season_say<V: 'static>(
@@ -138,35 +189,23 @@ impl Drawing {
         };
         let request = self.state.requests.get(&key);
         let status = status::season_status(season, request, Instant::now());
-        let choosing = self.is_choosing(show, number);
+        let list = ListKey::Season {
+            show: show.to_string(),
+            season: number,
+        };
         let mut buttons = Vec::new();
-        // An open list can always be closed again.
-        if choosing || (season.missing > 0 && season.downloading == 0) {
+        // Something to get, or downloaded episodes to replace; an open list
+        // can always be closed again.
+        let choosable = season.downloading == 0 && (season.missing > 0 || season.downloaded > 0);
+        if choosable || self.lists.is_choosing(&list) {
             let (shows, show) = (self.shows.clone(), show.to_string());
-            let label = if choosing {
-                "Hide Releases"
-            } else {
-                "Choose Release"
-            };
-            let label = motion.changing_text(
-                format!("sonarr-choose-label-{show}-{number}"),
-                label,
-                |text| div().whitespace_nowrap().child(text),
+            buttons.push(
+                self.lists
+                    .choose_button(&list, false, motion, cx, move |_, _, cx| {
+                        let show = show.clone();
+                        shows.update(cx, |shows, cx| shows.toggle_releases(show, number, cx));
+                    }),
             );
-            // As wide as the longer label, so the button keeps its width.
-            let label = div()
-                .relative()
-                .child(div().opacity(0.0).child("Choose Release"))
-                .child(div().absolute().top_0().left_0().child(label));
-            buttons.push(widgets::button_with(
-                SharedString::from(format!("sonarr-choose-{number}")),
-                label,
-                cx,
-                move |_, _, cx| {
-                    let show = show.clone();
-                    shows.update(cx, |shows, cx| shows.toggle_releases(show, number, cx));
-                },
-            ));
         }
         if let Some(label) = status.button {
             let (shows, show) = (self.shows.clone(), show.to_string());
@@ -182,8 +221,10 @@ impl Drawing {
         }
         buttons.extend(self.watch_button(&key, season, motion, cx));
         let panels: Vec<AnyElement> = [
+            self.replacing_note(show, number, motion, cx),
             self.watch_panel(&key, motion, cx),
-            self.release_panel(show, number, motion, cx),
+            (self.lists.panel(&list, motion, cx))
+                .map(|list| div().pl(px(24.0)).child(list).into_any_element()),
         ]
         .into_iter()
         .flatten()
@@ -197,7 +238,7 @@ impl Drawing {
                 .into_any_element()
         });
         SonarrSay {
-            status: status.text,
+            status: Some(status.text),
             color: status.color,
             buttons,
             panel,

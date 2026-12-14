@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::{Context, Entity, EventEmitter};
+use gpui::{App, Context, Entity, EventEmitter};
 
 use super::preferences::Preferences;
 use crate::arr::connections::{Connections, Id};
@@ -18,6 +18,7 @@ use crate::library::Db;
 use crate::motion::APPEAR;
 use crate::notify;
 
+pub(super) mod choosing;
 pub(super) mod drawing;
 mod watch;
 
@@ -35,6 +36,19 @@ pub(super) struct MovieKey {
     pub server: i64,
     /// Its Radarr id.
     pub movie: i64,
+}
+
+/// Where a library movie is in its server's Radarr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Found {
+    Asking,
+    /// Radarr doesn't have it.
+    Absent,
+    /// Its Radarr id, and whether Radarr has its file.
+    Ready {
+        movie: i64,
+        file: bool,
+    },
 }
 
 /// A notification about a watched movie was clicked: show its page.
@@ -86,6 +100,8 @@ pub(super) struct Movies {
     checking: HashSet<MovieKey>,
     /// Where a click on a watch's notification goes.
     clicks: Option<UnboundedSender<MovieKey>>,
+    /// Where library movies are in Radarr, by server and TMDB id.
+    found: HashMap<(i64, String), Found>,
 }
 
 impl EventEmitter<WatchOpened> for Movies {}
@@ -103,7 +119,56 @@ impl Movies {
             changes: 0,
             checking: HashSet::new(),
             clicks: None,
+            found: HashMap::new(),
         }
+    }
+
+    /// The server's Radarr, if it has one.
+    pub(super) fn radarr(&self, server: i64, cx: &App) -> Option<Client> {
+        let radarr = Id {
+            server,
+            kind: Kind::Radarr,
+        };
+        self.connections.read(cx).apps().client(radarr)
+    }
+
+    /// Where a library movie is in Radarr, once asked.
+    pub(super) fn found(&self, server: i64, tmdb: &str) -> Option<Found> {
+        self.found.get(&(server, tmdb.to_string())).copied()
+    }
+
+    /// Asks the server's Radarr (again) for the movie with this TMDB id;
+    /// what was known stays meanwhile.
+    pub(super) fn find(&mut self, server: i64, tmdb: String, cx: &mut Context<Self>) {
+        let Some(client) = self.radarr(server, cx) else {
+            return;
+        };
+        let key = (server, tmdb);
+        if self.found.get(&key) == Some(&Found::Asking) {
+            return;
+        }
+        self.found.entry(key.clone()).or_insert(Found::Asking);
+        cx.spawn(async move |this, cx| {
+            let tmdb = key.1.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.movie_by_tmdb(&tmdb) })
+                .await;
+            this.update(cx, |this, cx| {
+                let found = match result {
+                    Ok(Some((movie, file))) => Found::Ready { movie, file },
+                    Ok(None) => Found::Absent,
+                    Err(e) => {
+                        eprintln!("[radarr] finding TMDB {}: {e:#}", key.1);
+                        Found::Absent
+                    }
+                };
+                this.found.insert(key, found);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Starts checking the watched movies: soon, then as often as chosen.
@@ -180,18 +245,10 @@ impl Movies {
         }
     }
 
-    fn client(&self, server: i64, cx: &Context<Self>) -> Option<Client> {
-        let radarr = Id {
-            server,
-            kind: Kind::Radarr,
-        };
-        self.connections.read(cx).apps().client(radarr)
-    }
-
     /// Asks Radarr whether the movie is out and, if it is (or it's in
     /// cinemas), searches its indexers for releases.
     fn check_watch(&mut self, watch: MovieWatch, cx: &mut Context<Self>) {
-        let Some(client) = self.client(watch.server, cx) else {
+        let Some(client) = self.radarr(watch.server, cx) else {
             return;
         };
         let key = watch.key();
@@ -337,7 +394,7 @@ impl Movies {
         if self.indexers.contains_key(&server) {
             return;
         }
-        let Some(client) = self.client(server, cx) else {
+        let Some(client) = self.radarr(server, cx) else {
             return;
         };
         self.indexers.insert(server, Vec::new());

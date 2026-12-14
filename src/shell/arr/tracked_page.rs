@@ -1,8 +1,9 @@
 //! The page of a show or movie that Sonarr or Radarr keeps and Jellyfin
 //! doesn't have (yet), opened from the app's list: its picture and
 //! overview, and getting it. A show lists its seasons, each with Sonarr's
-//! Download and Choose Release; a movie has Radarr's Download, and Notify
-//! When Out with its watch under the buttons.
+//! Download and Choose Release; a movie has Radarr's Download, Choose
+//! Release (to get it, or replace what's downloaded) and Notify When Out,
+//! with its watch and release list under the buttons.
 
 use std::time::{Duration, Instant};
 
@@ -219,6 +220,10 @@ impl Pages {
                     .children(actions),
             )
             .children((kind == Kind::Radarr).then(|| self.movie_watch(server, id, cx)))
+            .children((kind == Kind::Radarr).then(|| {
+                let key = WatchKey { server, movie: id };
+                radarr::choosing::release_area(&self.releases, key, &self.motion, cx)
+            }))
             .children(details::overview(&self.motion, about))
             .into_any_element();
 
@@ -295,6 +300,15 @@ impl Pages {
             movie: item.id,
         };
         let downloaded = matches!(item.have, Have::Movie { file: true, .. });
+        controls.push(radarr::choosing::choose_button(
+            &self.movies,
+            &self.releases,
+            watch,
+            &item.title,
+            downloaded,
+            &self.motion,
+            cx,
+        ));
         if !downloaded || self.movies.read(cx).watch(watch).is_some() {
             let movies = &self.movies;
             let button =

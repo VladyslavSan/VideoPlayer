@@ -12,6 +12,7 @@ use gpui::{AppContext as _, Context, Entity, EventEmitter};
 
 use super::cards::Cards;
 use super::page_motion::Motion;
+use super::releases::Releases;
 use super::season_block;
 use super::seasons::Seasons;
 use super::{radarr, sonarr};
@@ -52,6 +53,7 @@ pub(super) struct Shared {
     pub downloads: Entity<Downloads>,
     pub shows: Entity<sonarr::Shows>,
     pub movies: Entity<radarr::Movies>,
+    pub releases: Entity<Releases>,
     pub motion: Rc<Motion>,
     pub cards: Rc<Cards>,
 }
@@ -67,6 +69,8 @@ pub(super) struct Pages {
     shows: Entity<sonarr::Shows>,
     /// The movies watched until they're out.
     movies: Entity<radarr::Movies>,
+    /// The movies' release lists.
+    releases: Entity<Releases>,
     motion: Rc<Motion>,
     cards: Rc<Cards>,
     /// The seasons open on these pages, and their folding.
@@ -93,6 +97,7 @@ impl Pages {
             downloads,
             shows,
             movies,
+            releases,
             motion,
             cards,
         } = shared;
@@ -109,6 +114,9 @@ impl Pages {
         cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
         cx.observe(&shows, |_, _, cx| cx.notify()).detach();
         cx.observe(&movies, |_, _, cx| cx.notify()).detach();
+        cx.observe(&releases, |_, _, cx| cx.notify()).detach();
+        let replacements = releases.read(cx).replacements().clone();
+        cx.observe(&replacements, |_, _, cx| cx.notify()).detach();
         let names = Kind::ALL.map(|kind| {
             let input =
                 cx.new(|cx| TextInput::new(format!("Name of the {}", noun(kind)), false, cx));
@@ -126,6 +134,7 @@ impl Pages {
             downloads,
             shows,
             movies,
+            releases,
             motion,
             cards,
             seasons: Seasons::new(),

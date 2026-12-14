@@ -18,6 +18,7 @@ pub mod downloads;
 mod library;
 mod metadata;
 mod picture;
+mod replace;
 mod seasons;
 pub use activity::{Download, Event, Recent, State as DownloadState, Subject};
 pub use add::{AddOptions, Candidate, Monitor, Setup};
@@ -26,6 +27,7 @@ pub use add::{Habits, RootFolder, Tag};
 pub use library::{Art, Have, MovieState, Tracked};
 pub use metadata::{Collection, CollectionMovie, MetaEpisode, show_episodes};
 pub use picture::readable;
+pub use replace::{Replacement, Step as ReplaceStep, Target, step as replace_step};
 pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -329,8 +331,32 @@ impl Client {
         path: &str,
         body: Option<&Value>,
     ) -> Result<T> {
+        let name = self.kind.name();
+        self.send(method, path, body)?
+            .body_mut()
+            .read_json()
+            .with_context(|| format!("unexpected answer from {}; is this {name}?", self.base))
+    }
+
+    /// DELETE; the answer is empty.
+    fn delete(&self, path: &str) -> Result<()> {
+        self.send("DELETE", path, None).map(drop)
+    }
+
+    /// Sends the request; the answer, once it says it went through.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let url = format!("{}/api/v3{path}", self.base);
         let sent = match (method, body) {
+            ("DELETE", _) => self
+                .agent
+                .delete(&url)
+                .header("X-Api-Key", &self.key)
+                .call(),
             ("PUT", Some(body)) => self
                 .agent
                 .put(&url)
@@ -362,10 +388,11 @@ impl Client {
                 )
             }
         }
-        response
-            .body_mut()
-            .read_json()
-            .with_context(|| format!("unexpected answer from {}; is this {name}?", self.base))
+        Ok(response)
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {

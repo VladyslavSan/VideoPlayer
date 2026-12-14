@@ -1,88 +1,24 @@
-//! Choosing a release yourself, like Sonarr's interactive search: what the
-//! indexers offer for a season, sorted as picked (starred indexers first),
-//! Sonarr's own pick marked, its rejects listed or not, and a Download each.
+//! Drawing the open release lists: a summary, the sort and indexer chips,
+//! and the releases, each with its Download; rearranging crossfades.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::rc::Rc;
 
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, ClickEvent, Context, Div, FontWeight, SharedString,
-    div, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Div, Entity, FontWeight,
+    SharedString, div, prelude::*, px, rgb, rgba,
 };
 
-use super::release_order::{self, ReleaseChoices, SortBy};
-use super::{Answer, Drawing, Request, SeasonKey, Shows, State};
-use crate::arr::Release;
+use super::order::{self, ReleaseChoices, SortBy};
+use super::{Before, ListKey, Rearranged, ReleaseList, ReleasePanel, Releases, State};
+use crate::arr::{Release, Target};
 use crate::motion::{self, APPEAR};
 use crate::shell::page_motion::Motion;
-use crate::shell::preferences::Preferences;
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT, widgets};
 
 /// Longest list drawn at once.
 const SHOWN: usize = 50;
-/// How faint a release Sonarr would reject is drawn.
+/// How faint a release the app would reject is drawn.
 const REJECTED_OPACITY: f32 = 0.6;
-
-#[derive(Clone)]
-enum ReleaseList {
-    Searching,
-    Ready(Vec<Release>),
-    Failed(SharedString),
-}
-
-/// A season's open release list.
-#[derive(Clone)]
-pub(super) struct ReleasePanel {
-    list: ReleaseList,
-    /// Only this indexer's releases are listed.
-    indexer: Option<String>,
-    /// Which opening of a list this is, to key its fades.
-    opened: u64,
-    /// Fading away since then, once closed.
-    closing: Option<Instant>,
-    /// The release being sent, and the ones sent.
-    grabbing: Option<String>,
-    grabbed: Vec<String>,
-    error: Option<SharedString>,
-}
-
-impl ReleasePanel {
-    /// The releases listed, in order; empty while there are none.
-    fn arranged<'a>(&'a self, choices: &ReleaseChoices) -> Vec<&'a Release> {
-        match &self.list {
-            ReleaseList::Ready(releases) => {
-                release_order::arrange(releases, choices, self.indexer.as_deref())
-            }
-            _ => Vec::new(),
-        }
-    }
-}
-
-/// How the release lists were arranged before a change: they fade from
-/// that to how they are now.
-#[derive(Clone)]
-pub(super) struct Rearranged {
-    at: Instant,
-    /// Which change this was, to key its fades.
-    change: u64,
-    choices: ReleaseChoices,
-    panels: HashMap<SeasonKey, Before>,
-}
-
-/// An open list as it was before a change.
-#[derive(Clone)]
-struct Before {
-    indexer: Option<String>,
-    /// The releases listed, in order.
-    listed: Vec<String>,
-}
-
-impl Rearranged {
-    /// The change, while its fades are running.
-    fn recent(rearranged: Option<&Rearranged>) -> Option<&Rearranged> {
-        rearranged.filter(|r| r.at.elapsed() < APPEAR.time())
-    }
-}
 
 /// `24.3 GB`, `700 MB`.
 fn format_size(bytes: u64) -> String {
@@ -122,7 +58,7 @@ fn facts(release: &Release) -> String {
     }
     facts.extend(release.age_hours.map(format_age));
     if !release.indexer.is_empty() {
-        facts.push(release_order::short_indexer(&release.indexer).to_string());
+        facts.push(order::short_indexer(&release.indexer).to_string());
     }
     let languages = release.languages();
     if !languages.is_empty() {
@@ -134,199 +70,17 @@ fn facts(release: &Release) -> String {
     facts.join(" · ")
 }
 
-/// How many releases were found, and what Sonarr makes of them.
-fn summary(approved: usize, rejected: usize) -> String {
+/// How many releases were found, and what `app` makes of them.
+fn summary(approved: usize, rejected: usize, app: &str) -> String {
+    let found = |n: usize| match n {
+        1 => "1 release found".to_string(),
+        n => format!("{n} releases found"),
+    };
     match (approved, rejected) {
-        (0, n) => format!("{n} releases found; Sonarr would reject all of them."),
-        (a, 0) => format!("{a} releases found."),
-        (a, n) => format!(
-            "{} releases found: Sonarr would take {a} and reject {n}.",
-            a + n
-        ),
-    }
-}
-
-impl Shows {
-    /// Opens the season's release list (searching the indexers), or
-    /// closes it.
-    pub(super) fn toggle_releases(&mut self, show: String, season: u32, cx: &mut Context<Self>) {
-        let key = SeasonKey { show, season };
-        if let Some(panel) = self.state_mut().panels.get_mut(&key) {
-            if panel.closing.take().is_none() {
-                if motion::enabled() {
-                    panel.closing = Some(Instant::now());
-                    self.remove_once_faded(key, cx);
-                } else {
-                    self.state_mut().panels.remove(&key);
-                }
-            }
-            cx.notify();
-            return;
-        }
-        let Some((client, _)) = self.sonarr_for(&key.show, cx) else {
-            return;
-        };
-        let Some(Answer::Ready(found)) = self.state.answers.get(&key.show) else {
-            return;
-        };
-        let series = found.series;
-        let opened = self.next_change();
-        self.state_mut().panels.insert(
-            key.clone(),
-            ReleasePanel {
-                list: ReleaseList::Searching,
-                indexer: None,
-                opened,
-                closing: None,
-                grabbing: None,
-                grabbed: Vec::new(),
-                error: None,
-            },
-        );
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { client.season_releases(series, season) })
-                .await;
-            this.update(cx, |this, cx| {
-                // Closed while searching: nothing to show.
-                let Some(panel) = this.state_mut().panels.get_mut(&key) else {
-                    return;
-                };
-                panel.list = match result {
-                    Ok(releases) => ReleaseList::Ready(releases),
-                    Err(e) => {
-                        eprintln!("[sonarr] releases for {} season {season}: {e:#}", key.show);
-                        ReleaseList::Failed(format!("Couldn't search: {e:#}").into())
-                    }
-                };
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Forgets a closed list once it has faded away, unless it was opened
-    /// again meanwhile.
-    fn remove_once_faded(&mut self, key: SeasonKey, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(APPEAR.time()).await;
-            this.update(cx, |this, cx| {
-                let panels = &this.state.panels;
-                if panels.get(&key).is_some_and(|p| p.closing.is_some()) {
-                    this.state_mut().panels.remove(&key);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Sends the release with this `guid`, from the season's open list, to
-    /// the download client.
-    fn grab_release(&mut self, key: SeasonKey, guid: String, cx: &mut Context<Self>) {
-        let Some((client, _)) = self.sonarr_for(&key.show, cx) else {
-            return;
-        };
-        let Some(panel) = self.state_mut().panels.get_mut(&key) else {
-            return;
-        };
-        let ReleaseList::Ready(releases) = &panel.list else {
-            return;
-        };
-        let Some(release) = releases.iter().find(|r| r.guid == guid).cloned() else {
-            return;
-        };
-        panel.grabbing = Some(guid.clone());
-        panel.error = None;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { client.grab(&release) })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Some(panel) = this.state_mut().panels.get_mut(&key) {
-                    panel.grabbing = None;
-                    match &result {
-                        Ok(()) => panel.grabbed.push(guid.clone()),
-                        Err(e) => {
-                            panel.error = Some(format!("Sonarr couldn't send it: {e:#}").into())
-                        }
-                    }
-                }
-                if result.is_ok() {
-                    let (show, season) = (key.show.clone(), key.season);
-                    eprintln!("[sonarr] {show} season {season}: sent a chosen release");
-                    let grabbed = Request::Grabbed(Instant::now());
-                    this.state_mut().requests.insert(key, grabbed);
-                    // Follows the download from Sonarr's queue.
-                    this.ask(show, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Changes how the lists are arranged, so they fade from how they were
-    /// to how they are now; saves the choices if they changed.
-    fn rearrange(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut State)) {
-        let choices = self.state.release_choices.clone();
-        let panels = self
-            .state
-            .panels
-            .iter()
-            .map(|(key, panel)| {
-                let listed = panel.arranged(&choices);
-                let before = Before {
-                    indexer: panel.indexer.clone(),
-                    listed: listed.iter().map(|r| r.guid.clone()).collect(),
-                };
-                (key.clone(), before)
-            })
-            .collect();
-        let change_number = self.next_change();
-        let state = self.state_mut();
-        change(state);
-        if state.release_choices != choices {
-            Preferences::of(&self.db).set_release_choices(&self.state.release_choices);
-        }
-        self.state_mut().rearranged = Some(Rearranged {
-            at: Instant::now(),
-            change: change_number,
-            choices,
-            panels,
-        });
-        cx.notify();
-    }
-
-    fn pick_sort(&mut self, sort: SortBy, cx: &mut Context<Self>) {
-        self.rearrange(cx, |state| state.release_choices.pick_sort(sort));
-    }
-
-    fn toggle_star(&mut self, indexer: String, cx: &mut Context<Self>) {
-        self.rearrange(cx, |state| state.release_choices.toggle_star(&indexer));
-    }
-
-    fn toggle_rejected(&mut self, cx: &mut Context<Self>) {
-        self.rearrange(cx, |state| {
-            let choices = &mut state.release_choices;
-            choices.show_rejected = !choices.show_rejected;
-        });
-    }
-
-    /// Lists only `indexer`'s releases in a season's list (None: all).
-    fn pick_indexer(&mut self, key: SeasonKey, indexer: Option<String>, cx: &mut Context<Self>) {
-        self.rearrange(cx, |state| {
-            if let Some(panel) = state.panels.get_mut(&key) {
-                panel.indexer = indexer;
-            }
-        });
+        (0, 1) => format!("1 release found; {app} would reject it."),
+        (0, n) => format!("{}; {app} would reject all of them.", found(n)),
+        (a, 0) => format!("{}.", found(a)),
+        (a, n) => format!("{}: {app} would take {a} and reject {n}.", found(a + n)),
     }
 }
 
@@ -379,39 +133,81 @@ impl Chip {
     }
 }
 
+/// The open lists, as of when a page is drawn; its buttons ask the
+/// `Releases` it came from.
+pub(in crate::shell) struct Drawing {
+    releases: Entity<Releases>,
+    state: Rc<State>,
+}
+
 impl Drawing {
-    /// Whether the season's release list is open (and not closing).
-    pub(super) fn is_choosing(&self, show: &str, season: u32) -> bool {
-        let key = SeasonKey {
-            show: show.to_string(),
-            season,
-        };
-        self.state
-            .panels
-            .get(&key)
-            .is_some_and(|panel| panel.closing.is_none())
+    pub(in crate::shell) fn of(releases: &Entity<Releases>, cx: &App) -> Self {
+        Self {
+            releases: releases.clone(),
+            state: releases.read(cx).state.clone(),
+        }
     }
 
-    /// The release list under a season's line, while open or closing:
-    /// it fades in, and out again when closed.
-    pub(super) fn release_panel<V: 'static>(
+    /// Whether the list is open (and not closing).
+    pub(in crate::shell) fn is_choosing(&self, key: &ListKey) -> bool {
+        let panel = self.state.panels.get(key);
+        panel.is_some_and(|panel| panel.closing.is_none())
+    }
+
+    /// Choose Release, or Hide Releases while the list is open; `toggle`
+    /// opens or closes it. Keeps its width as its label changes. `large`:
+    /// as big as a page's buttons (a movie's), not a row's (a season's).
+    pub(in crate::shell) fn choose_button<V: 'static>(
         &self,
-        show: &str,
-        season: u32,
+        key: &ListKey,
+        large: bool,
+        motion: &Motion,
+        cx: &mut Context<V>,
+        toggle: impl Fn(&mut V, &mut gpui::Window, &mut Context<V>) + 'static,
+    ) -> AnyElement {
+        let slug = key.slug();
+        let label = if self.is_choosing(key) {
+            "Hide Releases"
+        } else {
+            "Choose Release"
+        };
+        let label = motion.changing_text(format!("choose-label-{slug}"), label, |text| {
+            div().whitespace_nowrap().child(text)
+        });
+        // As wide as the longer label.
+        let label = div()
+            .relative()
+            .child(div().opacity(0.0).child("Choose Release"))
+            .child(div().absolute().top_0().left_0().child(label));
+        let id = SharedString::from(format!("choose-{slug}"));
+        match large {
+            true => widgets::action_button_with(id, label, cx, toggle),
+            false => widgets::button_with(id, label, cx, toggle),
+        }
+    }
+
+    /// The list, while open or closing: it fades in, and out again when
+    /// closed.
+    pub(in crate::shell) fn panel<V: 'static>(
+        &self,
+        key: &ListKey,
         motion: &Motion,
         cx: &mut Context<V>,
     ) -> Option<AnyElement> {
-        let key = SeasonKey {
-            show: show.to_string(),
-            season,
-        };
-        let panel = self.state.panels.get(&key)?;
+        let panel = self.state.panels.get(key)?;
         let opened = panel.opened;
-        let searching = move || {
-            note(
-                format!("Searching your indexers for season {season}… this can take a minute."),
-                MUTED,
-            )
+        let what = match panel.source.target {
+            Target::Season { season, .. } => format!("season {season}"),
+            Target::Movie { .. } => "the movie".to_string(),
+        };
+        let searching = {
+            let what = what.clone();
+            move || {
+                note(
+                    format!("Searching your indexers for {what}… this can take a minute."),
+                    MUTED,
+                )
+            }
         };
         let searching_id = format!("releases-searching-{opened}");
         let found_id = format!("releases-found-{opened}");
@@ -427,12 +223,12 @@ impl Drawing {
                 searching_id,
                 searching(),
                 found_id,
-                note("The indexers found nothing for this season.".into(), MUTED),
+                note(format!("The indexers found nothing for {what}."), MUTED),
             ),
             ReleaseList::Ready(releases) => {
                 let open = OpenList {
                     drawing: self,
-                    key: &key,
+                    key,
                     panel,
                     releases,
                     motion,
@@ -442,15 +238,14 @@ impl Drawing {
                 motion.arriving_over(searching_id, searching(), found_id, list)
             }
         };
-        let panel_box = div().pl(px(24.0)).child(content);
-        Some(motion.fading_out(panel.closing, panel_box))
+        Some(motion.fading_out(panel.closing, div().child(content)))
     }
 }
 
-/// Where a release stands with Sonarr.
+/// Where a release stands with the app.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rank {
-    /// What Sonarr itself would grab.
+    /// What the app itself would grab.
     Pick,
     Other,
 }
@@ -477,7 +272,7 @@ impl Layer {
 /// An open list of releases found, being drawn.
 struct OpenList<'a> {
     drawing: &'a Drawing,
-    key: &'a SeasonKey,
+    key: &'a ListKey,
     panel: &'a ReleasePanel,
     releases: &'a [Release],
     motion: &'a Motion,
@@ -486,8 +281,31 @@ struct OpenList<'a> {
 }
 
 impl OpenList<'_> {
+    /// "Sonarr" or "Radarr".
+    fn app(&self) -> &'static str {
+        self.panel.source.app()
+    }
+
+    /// On something downloaded: that what's picked replaces it only once
+    /// it's downloaded.
+    fn replacing_note(&self) -> Option<AnyElement> {
+        if !self.panel.source.replaces {
+            return None;
+        }
+        let text = match self.panel.source.target {
+            Target::Movie { .. } => "You have this movie: the release you pick downloads first, \
+                and replaces yours only once it has finished."
+                .to_string(),
+            Target::Season { season, .. } => format!(
+                "Season {season} has episodes downloaded: the release you pick downloads first, \
+                 and replaces them only once it has finished."
+            ),
+        };
+        Some(note(text, MUTED).into_any_element())
+    }
+
     fn choices(&self) -> &ReleaseChoices {
-        &self.drawing.state.release_choices
+        &self.drawing.state.choices
     }
 
     /// How this list was before the last change, while it fades.
@@ -500,11 +318,13 @@ impl OpenList<'_> {
     fn draw<V: 'static>(&self, cx: &mut Context<V>) -> Vec<AnyElement> {
         let approved = self.releases.iter().filter(|r| r.approved).count();
         let rejected = self.releases.len() - approved;
-        let mut children = vec![
-            note(summary(approved, rejected), MUTED).into_any_element(),
+        let mut children = Vec::new();
+        children.extend(self.replacing_note());
+        children.extend([
+            note(summary(approved, rejected, self.app()), MUTED).into_any_element(),
             self.sort_chips(cx),
             self.indexer_chips(cx),
-        ];
+        ]);
         if let Some(error) = &self.panel.error {
             children.push(note(error.to_string(), ERROR).into_any_element());
         }
@@ -515,10 +335,11 @@ impl OpenList<'_> {
     /// The releases listed, crossfading from how they were listed before.
     fn rows<V: 'static>(&self, cx: &mut Context<V>) -> AnyElement {
         let listed = self.panel.arranged(self.choices());
-        // Empty only when one indexer is picked and Sonarr rejects all of its.
+        // Empty only when one indexer is picked and the app rejects all of its.
         let now = if listed.is_empty() {
-            let why = "Sonarr would reject all of these; switch on Rejected to list them.";
-            div().child(note(why.into(), MUTED))
+            let app = self.app();
+            let why = format!("{app} would reject all of these; switch on Rejected to list them.");
+            div().child(note(why, MUTED))
         } else {
             self.row_list(&listed, Layer::Now, cx)
         };
@@ -536,7 +357,7 @@ impl OpenList<'_> {
     }
 
     fn row_list<V: 'static>(&self, listed: &[&Release], layer: Layer, cx: &mut Context<V>) -> Div {
-        let pick = release_order::sonarr_pick(self.releases);
+        let pick = order::app_pick(self.releases);
         let rows: Vec<AnyElement> = listed
             .iter()
             .take(SHOWN)
@@ -552,17 +373,17 @@ impl OpenList<'_> {
         div().flex().flex_col().gap_2().children(rows)
     }
 
-    /// Sort by…, and the Rejected switch when Sonarr rejects some.
+    /// Sort by…, and the Rejected switch when the app rejects some.
     fn sort_chips<V: 'static>(&self, cx: &mut Context<V>) -> AnyElement {
         let choices = self.choices();
-        let season = self.key.season;
+        let (slug, app) = (self.key.slug(), self.app());
         let mut chips: Vec<AnyElement> = SortBy::ALL
             .into_iter()
             .map(|sort| {
-                let id = format!("release-sort-{sort:?}-{season}");
+                let id = format!("release-sort-{sort:?}-{slug}");
                 let label = self.motion.changing_text(
                     format!("{id}-label"),
-                    choices.sort_label(sort),
+                    choices.sort_label(sort, app),
                     |text| div().px_3().py_1().whitespace_nowrap().child(text),
                 );
                 let chip = Chip {
@@ -574,12 +395,12 @@ impl OpenList<'_> {
                         change: change.change,
                     }),
                 };
-                let shows = self.drawing.shows.clone();
+                let releases = self.drawing.releases.clone();
                 chip.draw(self.motion)
                     .id(SharedString::from(id))
                     .cursor_pointer()
                     .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        shows.update(cx, |shows, cx| shows.pick_sort(sort, cx));
+                        releases.update(cx, |releases, cx| releases.pick_sort(sort, cx));
                     }))
                     .into_any_element()
             })
@@ -593,9 +414,9 @@ impl OpenList<'_> {
         chip_row("Sort", chips)
     }
 
-    /// The switch that lists the releases Sonarr would reject too.
+    /// The switch that lists the releases the app would reject too.
     fn rejected_chip<V: 'static>(&self, cx: &mut Context<V>) -> AnyElement {
-        let id = format!("release-rejected-{}", self.key.season);
+        let id = format!("release-rejected-{}", self.key.slug());
         let chip = Chip {
             id: id.clone().into(),
             content: div().px_3().py_1().child("Rejected").into_any_element(),
@@ -605,12 +426,12 @@ impl OpenList<'_> {
                 change: change.change,
             }),
         };
-        let shows = self.drawing.shows.clone();
+        let releases = self.drawing.releases.clone();
         chip.draw(self.motion)
             .id(SharedString::from(id))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                shows.update(cx, |shows, cx| shows.toggle_rejected(cx));
+                releases.update(cx, |releases, cx| releases.toggle_rejected(cx));
             }))
             .into_any_element()
     }
@@ -618,7 +439,7 @@ impl OpenList<'_> {
     /// All, then each indexer with its count: a click lists only its
     /// releases, its star keeps its releases first.
     fn indexer_chips<V: 'static>(&self, cx: &mut Context<V>) -> AnyElement {
-        let indexers = release_order::indexers(self.releases);
+        let indexers = order::indexers(self.releases);
         let mut chips = vec![self.all_chip(self.releases.len(), cx)];
         for (name, count) in indexers {
             chips.push(self.indexer_chip(name, count, cx));
@@ -628,7 +449,7 @@ impl OpenList<'_> {
 
     /// The chip listing every indexer's releases.
     fn all_chip<V: 'static>(&self, found: usize, cx: &mut Context<V>) -> AnyElement {
-        let id = format!("release-indexer-all-{}", self.key.season);
+        let id = format!("release-indexer-all-{}", self.key.slug());
         let chip = Chip {
             id: id.clone().into(),
             content: div()
@@ -642,13 +463,13 @@ impl OpenList<'_> {
                 change: change.change,
             }),
         };
-        let (shows, key) = (self.drawing.shows.clone(), self.key.clone());
+        let (releases, key) = (self.drawing.releases.clone(), self.key.clone());
         chip.draw(self.motion)
             .id(SharedString::from(id))
             .cursor_pointer()
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 let key = key.clone();
-                shows.update(cx, |shows, cx| shows.pick_indexer(key, None, cx));
+                releases.update(cx, |releases, cx| releases.pick_indexer(key, None, cx));
             }))
             .into_any_element()
     }
@@ -660,10 +481,14 @@ impl OpenList<'_> {
         count: usize,
         cx: &mut Context<V>,
     ) -> AnyElement {
-        let id = format!("release-indexer-{name}-{}", self.key.season);
+        let id = format!("release-indexer-{name}-{}", self.key.slug());
         let star = self.star(&name, &id, cx);
-        let text = format!("{} {count}", release_order::short_indexer(&name));
-        let (shows, key, pick_name) = (self.drawing.shows.clone(), self.key.clone(), name.clone());
+        let text = format!("{} {count}", order::short_indexer(&name));
+        let (releases, key, pick_name) = (
+            self.drawing.releases.clone(),
+            self.key.clone(),
+            name.clone(),
+        );
         let label = div()
             .id(SharedString::from(format!("{id}-pick")))
             .pr_3()
@@ -672,7 +497,7 @@ impl OpenList<'_> {
             .child(text)
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 let (key, name) = (key.clone(), Some(pick_name.clone()));
-                shows.update(cx, |shows, cx| shows.pick_indexer(key, name, cx));
+                releases.update(cx, |releases, cx| releases.pick_indexer(key, name, cx));
             }));
         let picked = |indexer: &Option<String>| indexer.as_deref() == Some(name.as_str());
         Chip {
@@ -696,7 +521,7 @@ impl OpenList<'_> {
             if starred { "★" } else { "☆" },
             |text| div().whitespace_nowrap().child(text),
         );
-        let (shows, name) = (self.drawing.shows.clone(), name.to_string());
+        let (releases, name) = (self.drawing.releases.clone(), name.to_string());
         div()
             .id(SharedString::from(format!("{id}-star")))
             .pl_2()
@@ -707,7 +532,7 @@ impl OpenList<'_> {
             .child(glyph)
             .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
                 let name = name.clone();
-                shows.update(cx, |shows, cx| shows.toggle_star(name, cx));
+                releases.update(cx, |releases, cx| releases.toggle_star(name, cx));
             }))
             .into_any_element()
     }
@@ -728,7 +553,7 @@ impl OpenList<'_> {
             let sending = div().text_sm().text_color(rgb(MUTED)).child("Sending…");
             (sending.into_any_element(), "sending")
         } else {
-            let (shows, key) = (self.drawing.shows.clone(), self.key.clone());
+            let (releases, key) = (self.drawing.releases.clone(), self.key.clone());
             let guid = release.guid.clone();
             let button = widgets::button(
                 SharedString::from(format!("{prefix}grab-{}", release.guid)),
@@ -736,7 +561,7 @@ impl OpenList<'_> {
                 cx,
                 move |_, _, cx| {
                     let (key, guid) = (key.clone(), guid.clone());
-                    shows.update(cx, |shows, cx| shows.grab_release(key, guid, cx));
+                    releases.update(cx, |releases, cx| releases.grab(key, guid, cx));
                 },
             );
             (button, "download")
@@ -775,7 +600,7 @@ impl OpenList<'_> {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(rgb(ACCENT))
-                    .child("Sonarr's pick")
+                    .child(format!("{}'s pick", self.app()))
             }))
             .child(
                 div()
@@ -855,12 +680,17 @@ mod tests {
     #[test]
     fn the_summary_says_what_sonarr_would_take() {
         assert_eq!(
-            summary(0, 4),
+            summary(0, 4, "Sonarr"),
             "4 releases found; Sonarr would reject all of them."
         );
-        assert_eq!(summary(3, 0), "3 releases found.");
+        assert_eq!(summary(3, 0, "Sonarr"), "3 releases found.");
+        assert_eq!(summary(1, 0, "Radarr"), "1 release found.");
         assert_eq!(
-            summary(3, 4),
+            summary(0, 1, "Radarr"),
+            "1 release found; Radarr would reject it."
+        );
+        assert_eq!(
+            summary(3, 4, "Sonarr"),
             "7 releases found: Sonarr would take 3 and reject 4."
         );
     }

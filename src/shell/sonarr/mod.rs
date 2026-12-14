@@ -13,22 +13,18 @@ use gpui::{Context, Entity, SharedString};
 
 use super::episode_list::EpisodeLine;
 use super::preferences::Preferences;
+use super::releases::{ListKey, Releases, Sent, Source};
 use crate::arr::connections::{Connections, Id};
 use crate::arr::{self, Client, Kind, SeasonSummary};
 use crate::library::Db;
 
 mod drawing;
-mod release_order;
-mod releases;
 mod status;
 mod watch;
 mod watch_drawing;
 mod watching;
 
 pub(super) use drawing::Drawing;
-pub(super) use release_order::{ReleaseChoices, short_indexer};
-pub(super) use releases::{Chip, ChipWas, chip_row, note};
-use releases::{Rearranged, ReleasePanel};
 use status::Request;
 pub(super) use watch::{CheckEvery, SeasonWatch, indexer_names};
 pub(super) use watching::WatchOpened;
@@ -112,12 +108,6 @@ struct State {
     places: HashMap<String, Place>,
     /// The Download buttons pressed.
     requests: HashMap<SeasonKey, Request>,
-    /// Open release lists.
-    panels: HashMap<SeasonKey, ReleasePanel>,
-    /// How release lists are arranged.
-    release_choices: ReleaseChoices,
-    /// The last time they were arranged anew, and how they were before.
-    rearranged: Option<Rearranged>,
     /// The seasons watched until complete.
     watches: Vec<SeasonWatch>,
     /// Watches just stopped, while they fade out.
@@ -184,8 +174,10 @@ impl State {
 /// What Sonarr says about shows, and what was asked of it here.
 pub(super) struct Shows {
     connections: Entity<Connections>,
-    /// Where the release lists' arrangement is saved.
+    /// Where the watches are saved.
     db: Rc<Db>,
+    /// The seasons' release lists.
+    releases: Entity<Releases>,
     /// Shared with the page being drawn; copied only if changed meanwhile.
     state: Rc<State>,
     /// The shows being asked about.
@@ -193,7 +185,7 @@ pub(super) struct Shows {
     /// The show whose page is open, while no video plays: it's asked
     /// about again as long as something downloads.
     open: Option<String>,
-    /// Counts release lists opened and rearranged, to key their fades.
+    /// Counts preference changes, to key their fades.
     changes: u64,
     /// The watched seasons being checked.
     checking: HashSet<SeasonKey>,
@@ -202,16 +194,24 @@ pub(super) struct Shows {
 }
 
 impl Shows {
-    pub(super) fn new(connections: Entity<Connections>, db: Rc<Db>) -> Self {
-        let preferences = Preferences::of(&db);
+    pub(super) fn new(
+        connections: Entity<Connections>,
+        db: Rc<Db>,
+        releases: Entity<Releases>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let state = State {
-            release_choices: preferences.release_choices(),
-            watches: preferences.season_watches(),
+            watches: Preferences::of(&db).season_watches(),
             ..State::default()
         };
+        cx.subscribe(&releases, |this, _, sent: &Sent, cx| {
+            this.release_sent(sent, cx)
+        })
+        .detach();
         Self {
             connections,
             db,
+            releases,
             state: Rc::new(state),
             asking: HashSet::new(),
             open: None,
@@ -324,6 +324,50 @@ impl Shows {
             .ok();
         })
         .detach();
+    }
+
+    /// Opens the season's release list (searching the indexers), or
+    /// closes it.
+    pub(super) fn toggle_releases(&mut self, show: String, season: u32, cx: &mut Context<Self>) {
+        let Some((client, _)) = self.sonarr_for(&show, cx) else {
+            return;
+        };
+        let Some((server, _)) = self.state.series(&show) else {
+            return;
+        };
+        let Some(Answer::Ready(found)) = self.state.answers.get(&show) else {
+            return;
+        };
+        let downloaded = found.seasons.iter().find(|s| s.number == season);
+        let source = Source {
+            client,
+            server,
+            target: arr::Target::Season {
+                series: found.series,
+                season,
+            },
+            title: format!("{} · Season {season}", found.title),
+            replaces: downloaded.is_some_and(|s| s.downloaded > 0),
+        };
+        let key = ListKey::Season { show, season };
+        self.releases
+            .update(cx, |releases, cx| releases.toggle(key, source, cx));
+    }
+
+    /// A release picked from a season's list was sent: its download is
+    /// followed from Sonarr's queue.
+    fn release_sent(&mut self, sent: &Sent, cx: &mut Context<Self>) {
+        let ListKey::Season { show, season } = &sent.key else {
+            return;
+        };
+        let key = SeasonKey {
+            show: show.clone(),
+            season: *season,
+        };
+        let grabbed = Request::Grabbed(Instant::now());
+        self.state_mut().requests.insert(key, grabbed);
+        self.ask(show.clone(), cx);
+        cx.notify();
     }
 
     /// Asks Sonarr to search for a season's episodes.
