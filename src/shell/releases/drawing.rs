@@ -578,6 +578,44 @@ impl OpenList<'_> {
         }
     }
 
+    /// The release's name; a link to its page at the indexer, when it has
+    /// one, like the apps' own lists.
+    fn release_title<V: 'static>(
+        &self,
+        release: &Release,
+        layer: Layer,
+        cx: &mut Context<V>,
+    ) -> AnyElement {
+        let name = div()
+            .min_w(px(0.0))
+            .text_sm()
+            .font_weight(FontWeight::MEDIUM)
+            .truncate()
+            .child(release.title.clone());
+        let Some(url) = release.page().map(String::from) else {
+            return name.into_any_element();
+        };
+        let id = format!("{}release-page-{}", layer.prefix(), release.guid);
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w(px(0.0))
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child(name)
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("↗"),
+            )
+            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(&url)))
+            .into_any_element()
+    }
+
     fn row<V: 'static>(
         &self,
         release: &Release,
@@ -602,14 +640,7 @@ impl OpenList<'_> {
                     .bg(rgb(ACCENT))
                     .child(format!("{}'s pick", self.app()))
             }))
-            .child(
-                div()
-                    .min_w(px(0.0))
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate()
-                    .child(release.title.clone()),
-            );
+            .child(self.release_title(release, layer, cx));
         let about = div()
             .flex()
             .flex_col()

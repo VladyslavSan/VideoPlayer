@@ -157,9 +157,17 @@ pub struct Release {
     pub release_weight: Option<i64>,
     #[serde(default)]
     pub full_season: bool,
+    /// The release's page at its indexer.
+    info_url: Option<String>,
 }
 
 impl Release {
+    /// The release's page at its indexer, if it has a web address.
+    pub fn page(&self) -> Option<&str> {
+        let url = self.info_url.as_deref()?.trim();
+        (url.starts_with("https://") || url.starts_with("http://")).then_some(url)
+    }
+
     /// "WEBDL-1080p".
     pub fn quality(&self) -> Option<String> {
         activity::quality_name(self.quality.as_ref()?)
@@ -672,10 +680,11 @@ mod tests {
     fn reads_releases() {
         let mut releases: Vec<Release> = serde_json::from_value(json!([
             {"guid": "b", "indexerId": 1, "title": "Show.S08.720p", "approved": false,
+             "infoUrl": "magnet:?xt=urn:btih:0",
              "rejections": ["Not wanted in profile"], "releaseWeight": 2,
              "quality": {"quality": {"name": "HDTV-720p"}}},
             {"guid": "a", "indexerId": 1, "title": "Show.S08.1080p", "approved": true,
-             "rejections": [], "releaseWeight": 1, "size": 1000,
+             "rejections": [], "releaseWeight": 1, "size": 1000, "infoUrl": "https://indexer.example/t/1",
              "quality": {"quality": {"name": "WEBDL-1080p"}}, "languages": [{"name": "English"}]},
             {"guid": "c", "indexerId": 2, "title": "Show.S08.2160p", "approved": false,
              "rejections": [{"reason": "Size too big", "type": "permanent"}]}
@@ -687,6 +696,10 @@ mod tests {
         assert_eq!(releases[0].quality().as_deref(), Some("WEBDL-1080p"));
         assert_eq!(releases[0].languages(), ["English"]);
         assert_eq!(releases[2].rejections(), ["Size too big"]);
+        assert_eq!(releases[0].page(), Some("https://indexer.example/t/1"));
+        // Only web pages are opened.
+        assert_eq!(releases[1].page(), None);
+        assert_eq!(releases[2].page(), None);
     }
 
     #[test]
