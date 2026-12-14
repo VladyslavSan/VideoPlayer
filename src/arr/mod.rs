@@ -18,6 +18,7 @@ pub mod downloads;
 mod library;
 mod metadata;
 mod picture;
+mod release_tags;
 mod replace;
 mod seasons;
 pub use activity::{Download, Event, Recent, State as DownloadState, Subject};
@@ -27,6 +28,7 @@ pub use add::{Habits, RootFolder, Tag};
 pub use library::{Art, Have, MovieState, Tracked};
 pub use metadata::{Collection, CollectionMovie, MetaEpisode, show_episodes};
 pub use picture::readable;
+pub use release_tags::tags as release_tags;
 pub use replace::{Replacement, Step as ReplaceStep, Target, step as replace_step};
 pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
 
@@ -159,6 +161,12 @@ pub struct Release {
     pub full_season: bool,
     /// The release's page at its indexer.
     info_url: Option<String>,
+    /// Freeleech and the like: names (Radarr) or bits (Sonarr).
+    #[serde(default)]
+    pub indexer_flags: Value,
+    /// "Collector's", "Director's Cut" (Radarr).
+    pub edition: Option<String>,
+    pub release_group: Option<String>,
 }
 
 impl Release {

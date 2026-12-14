@@ -10,7 +10,7 @@ use gpui::{
 
 use super::order::{self, ReleaseChoices, SortBy};
 use super::{Before, ListKey, Rearranged, ReleaseList, ReleasePanel, Releases, State};
-use crate::arr::{Release, Target};
+use crate::arr::{Release, Target, release_tags};
 use crate::motion::{self, APPEAR};
 use crate::shell::page_motion::Motion;
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT, widgets};
@@ -649,6 +649,12 @@ impl OpenList<'_> {
             .min_w(px(0.0))
             .child(title)
             .child(div().text_xs().text_color(rgb(MUTED)).child(facts(release)))
+            // What its name says of its picture, sound and subtitles.
+            .children(
+                release_tags(release)
+                    .line()
+                    .map(|line| div().text_xs().text_color(rgb(MUTED)).child(line)),
+            )
             .when(!rejections.is_empty(), |d| {
                 d.child(
                     div()
