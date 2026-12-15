@@ -15,8 +15,10 @@ use crate::library::{
     AfterReport, Catalog, Item, Library, Profile, Report, Source, SubtitleTuning, TrackPrefs,
 };
 use crate::media_session::MediaSession;
+use crate::opensubtitles;
 use crate::player::{self, Player, PlayerEvent};
 
+mod finder;
 mod pause;
 mod rules;
 mod stream;
@@ -85,6 +87,9 @@ impl EventEmitter<Event> for NowPlaying {}
 
 impl NowPlaying {
     pub(super) fn new(profile: Profile, library: Entity<Library>) -> Self {
+        // Subtitles downloaded for a video are for its playback only; a
+        // crash may have left some.
+        let _ = std::fs::remove_dir_all(profile.paths.found_subtitles());
         Self {
             profile,
             library,
@@ -160,15 +165,27 @@ impl NowPlaying {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| file.clone());
+        let prefs = self.track_prefs(None);
+        let video = opensubtitles::Video {
+            title: Path::new(&file)
+                .file_stem()
+                .map_or_else(|| title.clone(), |stem| stem.to_string_lossy().into_owned()),
+            year: None,
+            episode: None,
+            hash_from: opensubtitles::HashFrom::File(file.clone().into()),
+            ids_from: opensubtitles::IdsFrom::Nothing,
+        };
+        let find = Some(self.subtitle_finder(video, &prefs));
         let playback = player::Playback {
             title: title.into(),
             subtitle: None,
             episodes: Vec::new(),
             current: None,
-            prefs: self.track_prefs(None),
+            prefs,
             tuning: SubtitleTuning::default(),
             quality: None,
             thumb: None,
+            find,
         };
         let opening = Opening {
             url: file,
@@ -257,15 +274,18 @@ impl NowPlaying {
             eprintln!("[library] reading subtitle tuning: {e}");
             SubtitleTuning::default()
         });
+        let prefs = self.track_prefs(item.show.as_deref());
+        let find = Some(self.subtitle_finder(self.video_of(&item, cx), &prefs));
         let playback = player::Playback {
             title,
             subtitle,
             episodes,
             current,
-            prefs: self.track_prefs(item.show.as_deref()),
+            prefs,
             tuning,
             quality: None,
             thumb: item.thumb.clone(),
+            find,
         };
         let start = match start_at {
             StartAt::Beginning => 0.0,
@@ -463,6 +483,9 @@ impl NowPlaying {
             PlayerEvent::QualityChosen(quality) => self.change_quality(*quality, cx),
             PlayerEvent::SoundChosen { on, profile } => {
                 self.preferences().sound_chosen(*on, *profile)
+            }
+            PlayerEvent::SubtitleSearchLanguage(code) => {
+                self.preferences().set_subtitle_search_language(code)
             }
             PlayerEvent::AudioChosen(track) => {
                 for scope in self.pref_scopes() {

@@ -12,6 +12,7 @@ mod media_session;
 mod motion;
 mod net;
 mod notify;
+mod opensubtitles;
 mod player;
 mod secrets;
 mod shell;

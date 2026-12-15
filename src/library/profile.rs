@@ -35,6 +35,11 @@ impl Paths {
         })
     }
 
+    /// Subtitles downloaded for the video playing (temporary).
+    pub fn found_subtitles(&self) -> PathBuf {
+        self.db.with_file_name("subtitles")
+    }
+
     /// Seek bar preview pictures of the video playing (temporary).
     pub fn previews(&self) -> PathBuf {
         self.db.with_file_name("previews")

@@ -399,11 +399,20 @@ impl VideoSurface {
     /// Adds a subtitle file without selecting it. Must be called once the
     /// file has loaded; HTTP requests carry the same header as the video.
     pub fn add_subtitle(&self, subtitle: &ExternalSubtitle) -> Result<()> {
+        self.sub_add(subtitle, "auto")
+    }
+
+    /// Adds a subtitle file and turns it on.
+    pub fn add_subtitle_on(&self, subtitle: &ExternalSubtitle) -> Result<()> {
+        self.sub_add(subtitle, "select")
+    }
+
+    fn sub_add(&self, subtitle: &ExternalSubtitle, flag: &str) -> Result<()> {
         let title = subtitle.title.as_deref().unwrap_or("");
         let lang = subtitle.lang.as_deref().unwrap_or("");
         let url = crate::net::direct_url(&subtitle.url);
         self.mpv
-            .command("sub-add", &[&url, "auto", title, lang])
+            .command("sub-add", &[&url, flag, title, lang])
             .map_err(|e| anyhow!("adding subtitle {}: {e}", subtitle.url))
     }
 

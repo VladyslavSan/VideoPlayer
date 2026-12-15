@@ -258,7 +258,8 @@ impl Player {
         let tracks = self.icon_button("tracks", Icon::Subtitles, 22.0, cx, |this, _, _| {
             this.toggle_panel(Panel::Tracks)
         });
-        let active = self.fades.panel(Panel::Tracks).value();
+        let active = (self.fades.panel(Panel::Tracks).value())
+            .max(self.fades.panel(Panel::Subtitles).value());
         buttons.push(lit(tracks, active).into_any_element());
         let fullscreen =
             self.icon_button("fullscreen", fullscreen_icon, 20.0, cx, |_, window, _| {

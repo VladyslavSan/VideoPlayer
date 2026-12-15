@@ -328,7 +328,31 @@ impl Player {
             let row = ChoiceRow::of_track("subtitle", track, i + 1);
             rows.push(self.choice_row(row, cx, move |this, cx| this.select_subtitle(Some(id), cx)));
         }
+        rows.push(self.find_row(cx));
         rows
+    }
+
+    /// "Find subtitles…": opens the OpenSubtitles panel.
+    fn find_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("find-subtitles")
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1p5()
+            .rounded_lg()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .hover(|s| s.bg(rgba(ROW_HOVER)).text_color(rgb(super::TEXT)))
+            .child(div().size(px(18.0)).flex_none())
+            .child("Find subtitles…")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_finding(cx);
+                this.poke(cx);
+            }))
+            .into_any_element()
     }
 
     /// Speed, subtitle size and delay, the sound filter and, for a Jellyfin

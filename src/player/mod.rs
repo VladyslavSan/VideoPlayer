@@ -8,6 +8,7 @@ mod actions;
 mod activity;
 pub mod controls;
 mod fade;
+mod finding;
 mod keys;
 mod markers;
 mod messages;
@@ -50,6 +51,7 @@ use stream::Stream;
 use track_choice::Tracks;
 use up_next::UpNext;
 
+pub use finding::SubtitleFinder;
 pub use markers::SegmentSource;
 pub use playing::Episode;
 pub use previews::Previews;
@@ -83,6 +85,9 @@ pub enum PlayerEvent {
         /// The filter picked (kept while it's off).
         profile: SoundProfile,
     },
+    /// The viewer searched OpenSubtitles in another language (its code),
+    /// to search in first next time.
+    SubtitleSearchLanguage(&'static str),
 }
 
 /// What is being played, as shown in the player.
@@ -101,6 +106,8 @@ pub struct Playback {
     pub quality: Option<Quality>,
     /// Artwork for the system's now-playing panel.
     pub thumb: Option<std::path::PathBuf>,
+    /// For finding subtitles on OpenSubtitles.
+    pub find: Option<SubtitleFinder>,
 }
 
 /// What runs for as long as the player lives.
@@ -117,6 +124,7 @@ pub struct Player {
     status: Status,
     panels: Panels,
     tracks: Tracks,
+    finding: finding::Finding,
     markers: Markers,
     up_next: UpNext,
     sliders: Sliders,
@@ -209,6 +217,7 @@ impl Player {
             panels: Panels::new(playing.current_season().unwrap_or(0)),
             playing,
             tracks: Tracks::new(playback.prefs, playback.quality, tuning_note),
+            finding: finding::Finding::new(playback.find),
             markers: Markers::new(),
             up_next: UpNext::new(),
             sliders: Sliders::new(),

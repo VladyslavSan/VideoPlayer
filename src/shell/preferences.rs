@@ -32,6 +32,10 @@ const MOVIE_WATCHES: &str = "movie_watches";
 /// Releases picked to replace what's downloaded, followed until they have
 /// (`Replacement`s, as JSON).
 const REPLACEMENTS: &str = "replacements";
+/// The OpenSubtitles user signed in (the password is in the credential store).
+const OPENSUBTITLES_USER: &str = "opensubtitles_user";
+/// The language subtitles were last searched in (OpenSubtitles' code).
+const SUBTITLE_SEARCH_LANGUAGE: &str = "subtitle_search_language";
 const POSTER_REST: &str = "poster_brightness";
 const POSTER_LIT: &str = "poster_hover_brightness";
 /// Poster brightness at rest and lit, as fractions of the picture's own.
@@ -95,6 +99,33 @@ impl<'a> Preferences<'a> {
             .set_setting(&quality_setting(server), &quality.to_setting());
         if let Err(e) = saved {
             eprintln!("[library] saving quality: {e}");
+        }
+    }
+
+    /// The OpenSubtitles user signed in, if any.
+    pub(super) fn opensubtitles_user(self) -> Option<String> {
+        self.text(OPENSUBTITLES_USER)
+            .filter(|user| !user.is_empty())
+    }
+
+    pub(super) fn set_opensubtitles_user(self, user: Option<&str>) {
+        let saved = match user {
+            Some(user) => self.db.set_setting(OPENSUBTITLES_USER, user),
+            None => self.db.delete_setting(OPENSUBTITLES_USER),
+        };
+        if let Err(e) = saved {
+            eprintln!("[settings] saving the OpenSubtitles user: {e:#}");
+        }
+    }
+
+    /// The language subtitles were last searched in, if any.
+    pub(super) fn subtitle_search_language(self) -> Option<String> {
+        self.text(SUBTITLE_SEARCH_LANGUAGE)
+    }
+
+    pub(super) fn set_subtitle_search_language(self, code: &str) {
+        if let Err(e) = self.db.set_setting(SUBTITLE_SEARCH_LANGUAGE, code) {
+            eprintln!("[settings] saving the subtitle search language: {e:#}");
         }
     }
 

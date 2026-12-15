@@ -104,6 +104,13 @@ impl Player {
 
     /// Opens `panel`, or closes it if it's already open.
     pub(super) fn toggle_panel(&mut self, panel: Panel) {
+        // The subtitles panel stands in for the tracks panel: its button
+        // closes it.
+        if panel == Panel::Tracks && self.panels.is_open(Panel::Subtitles) {
+            self.finding.menu.close();
+            self.panels.close();
+            return;
+        }
         match self.panels.toggle(panel) {
             Some(Panel::Tracks) => self.tracks.read(&self.video),
             Some(Panel::Episodes) => {

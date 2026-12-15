@@ -37,7 +37,7 @@ pub struct Fades {
     /// The control bar and the title.
     pub controls: Fade,
     /// Each panel, by `Panel::index`.
-    panels: [Fade; 3],
+    panels: [Fade; 4],
     pub up_next: Fade,
     pub skip: Fade,
     /// The seek bar's time preview (and the bar thickening under it).
@@ -55,7 +55,7 @@ impl Fades {
     pub fn new() -> Self {
         Self {
             controls: Fade::new(true),
-            panels: [Fade::new(false); 3],
+            panels: [Fade::new(false); 4],
             up_next: Fade::new(false),
             skip: Fade::new(false),
             preview: Fade::new(false),

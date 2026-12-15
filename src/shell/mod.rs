@@ -42,6 +42,7 @@ mod setup;
 mod sidebar;
 mod sliders;
 mod sonarr;
+mod subtitle_account;
 mod switches;
 mod test_captures;
 mod transition;

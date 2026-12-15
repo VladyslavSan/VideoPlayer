@@ -11,10 +11,17 @@ pub(super) enum Panel {
     Tracks,
     Episodes,
     Shortcuts,
+    /// Subtitles from OpenSubtitles, opened from the tracks panel.
+    Subtitles,
 }
 
 impl Panel {
-    pub(super) const ALL: [Panel; 3] = [Panel::Tracks, Panel::Episodes, Panel::Shortcuts];
+    pub(super) const ALL: [Panel; 4] = [
+        Panel::Tracks,
+        Panel::Episodes,
+        Panel::Shortcuts,
+        Panel::Subtitles,
+    ];
 
     pub(super) fn index(self) -> usize {
         self as usize

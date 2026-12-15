@@ -55,6 +55,9 @@ pub(super) struct Tracks {
     pending_subtitles: Vec<ExternalSubtitle>,
     /// Subtitle files added to the stream so far, to add again if it's reopened.
     added_subtitles: Vec<ExternalSubtitle>,
+    /// Subtitle files found for the video (OpenSubtitles), kept when another
+    /// stream of it opens.
+    found_subtitles: Vec<ExternalSubtitle>,
     /// Subtitle position last sent to mpv, in percent of the window height.
     subtitle_position: f64,
     /// Said once the video shows: subtitles start with a saved delay or size.
@@ -77,6 +80,7 @@ impl Tracks {
             subtitle_settled: false,
             pending_subtitles: Vec::new(),
             added_subtitles: Vec::new(),
+            found_subtitles: Vec::new(),
             subtitle_position: 100.0,
             tuning_note,
             sound: Sound::new(),
@@ -102,7 +106,22 @@ impl Tracks {
     pub(super) fn reloaded(&mut self, subtitles: Vec<ExternalSubtitle>) {
         self.added_subtitles.clear();
         self.pending_subtitles = subtitles;
+        (self.pending_subtitles).extend(self.found_subtitles.iter().cloned());
         self.forget_tracks();
+    }
+
+    /// Adds a subtitle file found for the video and turns it on; it's added
+    /// again if the stream reopens.
+    pub(super) fn add_found(
+        &mut self,
+        video: &VideoSurface,
+        subtitle: ExternalSubtitle,
+    ) -> anyhow::Result<()> {
+        video.add_subtitle_on(&subtitle)?;
+        self.added_subtitles.push(subtitle.clone());
+        self.found_subtitles.push(subtitle);
+        self.subtitle_settled = true;
+        Ok(())
     }
 
     /// The same stream is opening again: its subtitle files are added again.

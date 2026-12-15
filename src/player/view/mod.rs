@@ -5,6 +5,7 @@ mod bar;
 mod episodes_panel;
 mod seek;
 mod shortcuts;
+mod subtitle_search;
 mod track_panel;
 mod up_next_card;
 mod widgets;
@@ -88,6 +89,10 @@ impl Player {
                     .when(self.panel_drawn(Panel::Episodes), |d| {
                         let shown = self.fades.panel(Panel::Episodes).value();
                         d.child(self.episodes_panel(cx).opacity(shown))
+                    })
+                    .when(self.panel_drawn(Panel::Subtitles), |d| {
+                        let shown = self.fades.panel(Panel::Subtitles).value();
+                        d.child(self.subtitle_search(window, cx).opacity(shown))
                     })
                     .child(self.control_bar(window, cx)),
             )
@@ -209,6 +214,9 @@ impl Render for Player {
         if !self.panels.is_open(Panel::Tracks) {
             self.tracks.quality.menu.close();
             self.tracks.sound.menu.close();
+        }
+        if !self.panels.is_open(Panel::Subtitles) {
+            self.finding.menu.close();
         }
         self.update_fades(window);
 

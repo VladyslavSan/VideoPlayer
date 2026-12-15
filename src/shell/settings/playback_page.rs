@@ -1,5 +1,6 @@
-//! Settings → Playback: the sound filters (`sound_page.rs`) and whether the
-//! media keys' next and previous switch episodes.
+//! Settings → Playback: the sound filters (`sound_page.rs`), the
+//! OpenSubtitles account (`subtitles_section.rs`) and whether the media
+//! keys' next and previous switch episodes.
 
 use gpui::{AnyElement, Context};
 
@@ -33,6 +34,7 @@ impl Settings {
             });
         vec![
             widgets::section("Sound", self.sound_entry(cx)),
+            widgets::section("Subtitles", self.subtitles_section(cx)),
             widgets::section("Headphones and media keys", media_keys),
         ]
     }

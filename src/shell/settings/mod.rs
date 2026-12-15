@@ -33,6 +33,7 @@ mod library_page;
 mod playback_page;
 mod sign_in;
 mod sound_page;
+mod subtitles_section;
 
 /// The width the pages' sections are laid out at.
 const PAGE_WIDTH: f32 = 760.0;
@@ -93,6 +94,8 @@ struct KeyTargets {
     sign_in_open: bool,
     /// The open Sonarr or Radarr form that has the keyboard focus.
     app_form: Option<connections::Id>,
+    /// The OpenSubtitles form has the keyboard focus.
+    subtitle_form: bool,
 }
 
 /// What a key does on the Settings screen.
@@ -104,6 +107,8 @@ enum KeyAction {
     NextAppField { id: connections::Id },
     SignIn,
     NextSignInField,
+    SaveSubtitleKey,
+    NextSubtitleField,
     Leave,
     Nothing,
 }
@@ -116,6 +121,8 @@ fn key_action(key: &str, targets: &KeyTargets) -> KeyAction {
         ("escape", _) if targets.sign_in_open => KeyAction::CloseSignIn,
         ("enter", Some(id)) => KeyAction::SaveApp { id },
         ("tab", Some(id)) => KeyAction::NextAppField { id },
+        ("enter", None) if targets.subtitle_form => KeyAction::SaveSubtitleKey,
+        ("tab", None) if targets.subtitle_form => KeyAction::NextSubtitleField,
         ("enter", None) if targets.sign_in_open => KeyAction::SignIn,
         ("tab", None) if targets.sign_in_open => KeyAction::NextSignInField,
         ("escape", _) => KeyAction::Leave,
@@ -147,6 +154,8 @@ pub(super) struct Settings {
     page_focus: FocusHandle,
     page: Page,
     sign_in: sign_in::SignIn,
+    /// Signing in to OpenSubtitles (Playback).
+    subtitles: subtitles_section::SubtitleSignIn,
     /// The streaming quality menu of a server, when open.
     quality_menu: menu::Shown<library_page::QualityMenu>,
     /// Controls waiting for a key.
@@ -191,6 +200,9 @@ impl Settings {
         let catalog = library.read(cx).catalog();
         let apps = connections.read(cx).apps();
         let poster_light = Preferences::of(&profile.db).poster_light();
+        let subtitles_saved = crate::shell::subtitle_account::api_key(&profile)
+            .map(|_| crate::shell::subtitle_account::username(&profile))
+            .map(subtitles_section::Saved::new);
         let mut settings = Self {
             profile,
             library,
@@ -201,6 +213,7 @@ impl Settings {
             page_focus,
             page: Page::default(),
             sign_in: sign_in::SignIn::new(cx),
+            subtitles: subtitles_section::SubtitleSignIn::new(subtitles_saved, cx),
             quality_menu: menu::Shown::default(),
             key_capture: controls_page::KeyCapture::default(),
             app_forms: HashMap::new(),
@@ -234,6 +247,7 @@ impl Settings {
             quality_menu_open: self.quality_menu.current().is_some(),
             sign_in_open: self.sign_in.is_open(),
             app_form: self.focused_app_form(window, cx),
+            subtitle_form: self.subtitles.is_focused(window, cx),
         };
         match key_action(event.keystroke.key.as_str(), &targets) {
             KeyAction::CloseQualityMenu => self.close_quality_menu(cx),
@@ -242,6 +256,8 @@ impl Settings {
             KeyAction::NextAppField { id } => self.focus_next_app_field(id, window, cx),
             KeyAction::SignIn => self.connect(window, cx),
             KeyAction::NextSignInField => self.focus_next_sign_in_field(window, cx),
+            KeyAction::SaveSubtitleKey => self.save_subtitle_key(window, cx),
+            KeyAction::NextSubtitleField => self.next_subtitle_field(window, cx),
             KeyAction::Leave => return KeyOutcome::Leave,
             KeyAction::Nothing => return KeyOutcome::Ignored,
         }
@@ -435,6 +451,7 @@ mod tests {
         quality_menu_open: false,
         sign_in_open: false,
         app_form: None,
+        subtitle_form: false,
     };
 
     fn sonarr() -> connections::Id {
@@ -450,6 +467,7 @@ mod tests {
             quality_menu_open: true,
             sign_in_open: true,
             app_form: Some(sonarr()),
+            subtitle_form: false,
         };
         assert_eq!(key_action("escape", &targets), KeyAction::CloseQualityMenu);
         targets.quality_menu_open = false;
@@ -466,6 +484,7 @@ mod tests {
             quality_menu_open: false,
             sign_in_open: true,
             app_form: Some(id),
+            subtitle_form: false,
         };
         assert_eq!(key_action("enter", &targets), KeyAction::SaveApp { id });
         assert_eq!(key_action("tab", &targets), KeyAction::NextAppField { id });
@@ -479,6 +498,17 @@ mod tests {
         };
         assert_eq!(key_action("enter", &targets), KeyAction::SignIn);
         assert_eq!(key_action("tab", &targets), KeyAction::NextSignInField);
+    }
+
+    #[test]
+    fn enter_and_tab_work_the_focused_subtitles_form() {
+        let targets = KeyTargets {
+            subtitle_form: true,
+            sign_in_open: true,
+            ..NOTHING_OPEN
+        };
+        assert_eq!(key_action("enter", &targets), KeyAction::SaveSubtitleKey);
+        assert_eq!(key_action("tab", &targets), KeyAction::NextSubtitleField);
     }
 
     #[test]

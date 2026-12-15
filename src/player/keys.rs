@@ -69,7 +69,10 @@ impl Player {
     /// Escape closes the innermost thing open: a menu, a panel, fullscreen,
     /// then the player.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tracks.quality.menu.close() | self.tracks.sound.menu.close() {
+        if self.tracks.quality.menu.close()
+            | self.tracks.sound.menu.close()
+            | self.finding.menu.close()
+        {
             // Closed (fading out).
         } else if self.panels.open().is_some() {
             self.panels.close();
