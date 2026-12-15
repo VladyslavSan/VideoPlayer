@@ -1,5 +1,6 @@
-//! The seek bar and the volume slider under the mouse: what is being
-//! dragged, where the seek bar is scrubbed to, and its hover preview.
+//! The seek bar, the volume slider and the subtitle delay slider under the
+//! mouse: what is being dragged, where the seek bar is scrubbed to, and its
+//! hover preview.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -7,6 +8,7 @@ use std::rc::Rc;
 use gpui::{Bounds, Context, MouseDownEvent, Pixels, Point, Window};
 
 use super::Player;
+use super::delay_slider::DelaySlider;
 use super::previews::Previews;
 
 /// Fraction of `bounds`' width at horizontal position `x`, clamped to 0..=1.
@@ -23,6 +25,7 @@ pub(super) fn fraction_at(bounds: Bounds<Pixels>, x: Pixels) -> f64 {
 pub(super) enum Drag {
     Seek,
     Volume,
+    Delay,
 }
 
 /// The seek bar under the mouse.
@@ -81,10 +84,11 @@ impl SeekBar {
     }
 }
 
-/// The control bar's two sliders.
+/// The control bar's two sliders, and the tracks panel's delay slider.
 pub(super) struct Sliders {
     drag: Option<Drag>,
     pub(super) seek: SeekBar,
+    pub(super) delay: DelaySlider,
     /// The volume slider's laid-out bounds, as the seek bar's.
     volume_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
@@ -100,6 +104,7 @@ impl Sliders {
                 previews: None,
                 bounds: Rc::default(),
             },
+            delay: DelaySlider::new(),
             volume_bounds: Rc::default(),
         }
     }
@@ -143,6 +148,19 @@ impl Player {
         self.poke(cx);
     }
 
+    pub(super) fn on_delay_down(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.sliders.drag = Some(Drag::Delay);
+        let delay = self.sliders.delay.drag(event.position.x);
+        self.slide_subtitle_delay(delay);
+        self.poke(cx);
+    }
+
     fn scrub_to(&mut self, position: Point<Pixels>) {
         if self.status.duration > 0.0 {
             let time = self.sliders.seek.time_at(position.x, self.status.duration);
@@ -153,24 +171,40 @@ impl Player {
 
     /// The mouse moved to `position`: carries a drag on (or ends one whose
     /// button was let go outside the window), and moves the time preview.
-    pub(super) fn drag_to(&mut self, position: Point<Pixels>, button_held: bool) {
+    pub(super) fn drag_to(
+        &mut self,
+        position: Point<Pixels>,
+        button_held: bool,
+        cx: &mut Context<Self>,
+    ) {
         match self.sliders.drag {
-            Some(_) if !button_held => self.finish_drag(),
+            Some(_) if !button_held => self.finish_drag(cx),
             Some(Drag::Seek) => self.scrub_to(position),
             Some(Drag::Volume) => self.set_volume(self.sliders.volume_at(position.x)),
+            Some(Drag::Delay) => {
+                let delay = self.sliders.delay.drag(position.x);
+                self.slide_subtitle_delay(delay);
+            }
             None => {}
         }
         let dragged = self.sliders.drag == Some(Drag::Seek);
         self.sliders.seek.mouse_moved(position, dragged);
     }
 
-    pub(super) fn finish_drag(&mut self) {
-        if self.sliders.drag.take() == Some(Drag::Seek)
-            && let Some(time) = self.sliders.seek.scrub.take()
-        {
-            // Land exactly where the bar was released.
-            self.video.seek_to(time);
-            self.status.position = time;
+    pub(super) fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        match self.sliders.drag.take() {
+            Some(Drag::Seek) => {
+                if let Some(time) = self.sliders.seek.scrub.take() {
+                    // Land exactly where the bar was released.
+                    self.video.seek_to(time);
+                    self.status.position = time;
+                }
+            }
+            Some(Drag::Delay) => {
+                self.sliders.delay.release(self.status.subtitle_delay);
+                self.subtitle_delay_slid(cx);
+            }
+            _ => {}
         }
     }
 }

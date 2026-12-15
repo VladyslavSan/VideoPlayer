@@ -7,6 +7,7 @@
 mod actions;
 mod activity;
 pub mod controls;
+mod delay_slider;
 mod fade;
 mod finding;
 mod keys;

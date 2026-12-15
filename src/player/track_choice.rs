@@ -298,6 +298,19 @@ impl Player {
         self.tuned(cx);
     }
 
+    /// The delay slider moved to `delay`; it's remembered once let go.
+    pub(super) fn slide_subtitle_delay(&mut self, delay: f64) {
+        if delay != self.status.subtitle_delay {
+            self.video.set_subtitle_delay(delay);
+            self.status.subtitle_delay = delay;
+        }
+    }
+
+    /// The delay slider was let go.
+    pub(super) fn subtitle_delay_slid(&mut self, cx: &mut Context<Self>) {
+        self.tuned(cx);
+    }
+
     /// The delay or size changed: remembered for the show's next episodes.
     fn tuned(&mut self, cx: &mut Context<Self>) {
         // A change made before the video shows makes the note out of date.

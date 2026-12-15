@@ -53,7 +53,7 @@ impl Player {
             return;
         }
         let button_held = event.pressed_button == Some(MouseButton::Left);
-        self.drag_to(event.position, button_held);
+        self.drag_to(event.position, button_held, cx);
         self.poke(cx);
     }
 
@@ -63,7 +63,7 @@ impl Player {
         }
         // Only the end of a slider drag counts as activity otherwise.
         if self.sliders.is_dragging() {
-            self.finish_drag();
+            self.finish_drag(cx);
             self.poke(cx);
         }
     }

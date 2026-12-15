@@ -137,6 +137,11 @@ impl Player {
             self.fades.shown.skip = target.label;
         }
         self.fades.skip.set(skip.is_some());
+        // The delay slider running at an end, or kept around the delay.
+        match self.sliders.delay.run() {
+            Some(delay) => self.slide_subtitle_delay(delay),
+            None => self.sliders.delay.keep_in_view(self.status.subtitle_delay),
+        }
         let preview = self.sliders.seek.update_preview(self.status.duration);
         self.fades.preview.set(preview);
         let speed = (self.status.speed - 1.0).abs() > 0.01;
@@ -155,6 +160,7 @@ impl Player {
     fn fading(&self) -> bool {
         self.fades.moving()
             || self.messages.moving()
+            || self.sliders.delay.moving()
             || self.panels.switching(motion::OVERLAY.time())
     }
 

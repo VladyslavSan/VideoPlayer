@@ -2,11 +2,12 @@
 //! subtitle size and delay, sound filter, streaming quality).
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, MouseDownEvent, SharedString,
-    Stateful, Window, div, prelude::*, px, rgb, rgba,
+    AnyElement, ClickEvent, Context, Div, ElementId, FontWeight, MouseButton, MouseDownEvent,
+    SharedString, Stateful, Window, canvas, div, prelude::*, px, relative, rgb, rgba,
 };
 
-use super::{ACCENT, MUTED, format_delay, format_speed};
+use super::bar::TRACK;
+use super::{ACCENT, MUTED, SLIDER_HEIGHT, TEXT, format_delay, format_speed};
 use crate::jellyfin::{QUALITIES, Quality};
 use crate::player::{Player, tracks};
 use crate::ui::icons::{Icon, icon};
@@ -17,6 +18,8 @@ use crate::video::{SoundProfile, Track, TrackKind};
 const COLUMN_MAX_HEIGHT: f32 = 280.0;
 /// What lies under the mouse on a row.
 const ROW_HOVER: u32 = 0xffffff14;
+/// The delay slider's knob.
+const KNOB: f32 = 12.0;
 
 /// A row to pick in the tracks panel: a track, or "Off".
 struct ChoiceRow {
@@ -166,6 +169,121 @@ impl Player {
                         16.0,
                         cx,
                         move |this, _, cx| step(this, 1, cx),
+                    ))),
+            )
+            .into_any_element()
+    }
+
+    /// "Subtitle delay": what it is, and a slider between − and + buttons
+    /// for tenths of a second. The slider reaches 5 seconds either way and
+    /// re-centres when let go; held at an end, it keeps going.
+    fn delay_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let delay = self.status.subtitle_delay;
+        let slider = &self.sliders.delay;
+        let knob = slider.knob(delay);
+        let bounds = slider.bounds_cell();
+        let ticks = slider.ticks().into_iter().map(|tick| {
+            let height = if tick.major { 10.0 } else { 6.0 };
+            div()
+                .absolute()
+                .top(px((SLIDER_HEIGHT - height) / 2.0))
+                .left(relative(tick.at))
+                .ml(px(-0.5))
+                .w(px(1.0))
+                .h(px(height))
+                .bg(if tick.zero { rgb(ACCENT) } else { rgb(MUTED) })
+        });
+        let small = |button: Stateful<Div>| button.size(px(30.0));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Subtitle delay"),
+                    )
+                    .child(div().text_sm().child(format_delay(delay))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(small(self.icon_button(
+                        ("sub-delay", 0usize),
+                        Icon::Minus,
+                        16.0,
+                        cx,
+                        |this, _, cx| this.step_subtitle_delay(-0.1, cx),
+                    )))
+                    .child(
+                        // The scale slides inside the track, clipped at its
+                        // ends; the knob, over it, is inset to fit at either.
+                        div()
+                            .id("sub-delay-slider")
+                            .flex_1()
+                            .h(px(SLIDER_HEIGHT))
+                            .relative()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_delay_down))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(KNOB / 2.0))
+                                    .right(px(KNOB / 2.0))
+                                    .overflow_hidden()
+                                    .child(
+                                        canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
+                                            .absolute()
+                                            .size_full(),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left_0()
+                                            .right_0()
+                                            .top(px((SLIDER_HEIGHT - 2.0) / 2.0))
+                                            .h(px(2.0))
+                                            .bg(rgba(TRACK)),
+                                    )
+                                    .children(ticks),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left(px(KNOB / 2.0))
+                                    .right(px(KNOB / 2.0))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top(px((SLIDER_HEIGHT - KNOB) / 2.0))
+                                            .left(relative(knob))
+                                            .ml(px(-KNOB / 2.0))
+                                            .size(px(KNOB))
+                                            .rounded_full()
+                                            .bg(rgb(TEXT)),
+                                    ),
+                            ),
+                    )
+                    .child(small(self.icon_button(
+                        ("sub-delay", 1usize),
+                        Icon::Plus,
+                        16.0,
+                        cx,
+                        |this, _, cx| this.step_subtitle_delay(0.1, cx),
                     ))),
             )
             .into_any_element()
@@ -374,13 +492,7 @@ impl Player {
                 cx,
                 |this, d, cx| this.step_subtitle_scale(d as f64 * 0.1, cx),
             ),
-            self.stepper(
-                "sub-delay",
-                "Subtitle delay",
-                format_delay(status.subtitle_delay),
-                cx,
-                |this, d, cx| this.step_subtitle_delay(d as f64 * 0.1, cx),
-            ),
+            self.delay_row(cx),
         ];
         options.push(self.sound_picker(window, cx));
         if let Some(quality) = self.tracks.quality.current {
