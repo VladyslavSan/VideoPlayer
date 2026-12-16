@@ -17,8 +17,9 @@ const CHUNK: u64 = 64 * 1024;
 /// The hash of a file of `size` bytes from its first and last `CHUNK`.
 pub fn compute(size: u64, head: &[u8], tail: &[u8]) -> String {
     let sum = |bytes: &[u8]| {
-        bytes.chunks_exact(8).fold(0u64, |sum, word| {
-            sum.wrapping_add(u64::from_le_bytes(word.try_into().unwrap()))
+        let (words, _) = bytes.as_chunks::<8>();
+        words.iter().fold(0u64, |sum, word| {
+            sum.wrapping_add(u64::from_le_bytes(*word))
         })
     };
     let hash = size.wrapping_add(sum(head)).wrapping_add(sum(tail));
