@@ -268,16 +268,7 @@ impl TextInput {
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-        utf8_offset
+        utf16_offset_in(&self.content, offset)
     }
 
     fn offset_to_utf16(&self, offset: usize) -> usize {
@@ -384,21 +375,14 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .or(self.marked_range.clone())
-            .unwrap_or(self.selected_range.clone());
-        self.content =
-            (self.content[0..range.start].to_owned() + new_text + &self.content[range.end..])
-                .into();
-        self.marked_range =
-            (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
-        self.selected_range = new_selected_range_utf16
-            .as_ref()
-            .map(|range_utf16| self.range_from_utf16(range_utf16))
-            .map(|new_range| new_range.start + range.start..new_range.end + range.end)
-            .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+        apply_replace_and_mark(
+            &mut self.content,
+            &mut self.selected_range,
+            &mut self.marked_range,
+            range_utf16,
+            new_text,
+            new_selected_range_utf16,
+        );
         cx.notify();
     }
 
@@ -667,5 +651,105 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+fn utf16_offset_in(text: &str, offset: usize) -> usize {
+    let mut utf8_offset = 0;
+    let mut utf16_count = 0;
+    for ch in text.chars() {
+        if utf16_count >= offset {
+            break;
+        }
+        utf16_count += ch.len_utf16();
+        utf8_offset += ch.len_utf8();
+    }
+    utf8_offset
+}
+
+fn utf16_range_in(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    let start = range_utf16.start.min(range_utf16.end);
+    let end = range_utf16.start.max(range_utf16.end);
+    utf16_offset_in(text, start)..utf16_offset_in(text, end)
+}
+
+fn apply_replace_and_mark(
+    content: &mut SharedString,
+    selected_range: &mut Range<usize>,
+    marked_range: &mut Option<Range<usize>>,
+    range_utf16: Option<Range<usize>>,
+    new_text: &str,
+    new_selected_range_utf16: Option<Range<usize>>,
+) {
+    let range = range_utf16
+        .as_ref()
+        .map(|range_utf16| utf16_range_in(content, range_utf16))
+        .or_else(|| marked_range.clone())
+        .unwrap_or_else(|| selected_range.clone());
+    *content = (content[0..range.start].to_owned() + new_text + &content[range.end..]).into();
+    *marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+    *selected_range = new_selected_range_utf16
+        .as_ref()
+        .map(|range_utf16| utf16_range_in(new_text, range_utf16))
+        .map(|new_range| range.start + new_range.start..range.start + new_range.end)
+        .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_replace_and_mark_keeps_valid_selection() {
+        // Case 1: replacing a longer selection with shorter IME text.
+        let mut content: SharedString = "hello world".into();
+        let mut selected = 0..11;
+        let mut marked = None;
+        apply_replace_and_mark(
+            &mut content,
+            &mut selected,
+            &mut marked,
+            None,
+            "hi",
+            Some(0..2),
+        );
+        assert_eq!(content.as_ref(), "hi");
+        assert_eq!(selected, 0..2);
+        assert_eq!(marked, Some(0..2));
+
+        // Case 2: multibyte UTF-8 characters before range.start.
+        let mut content: SharedString = "日a日bc".into();
+        let mut selected = 4..4;
+        let mut marked = None;
+        apply_replace_and_mark(
+            &mut content,
+            &mut selected,
+            &mut marked,
+            None,
+            "!",
+            Some(0..1),
+        );
+        assert_eq!(content.as_ref(), "日a!日bc");
+        assert!(content.is_char_boundary(selected.start));
+        assert!(content.is_char_boundary(selected.end));
+        assert_eq!(selected, 4..5);
+        assert_eq!(marked, Some(4..5));
+
+        // Case 3: surrogate pair (emoji) in new_text (UTF-16 len 3, UTF-8 len 5).
+        let mut content: SharedString = "日a".into();
+        let mut selected = 4..4;
+        let mut marked = None;
+        apply_replace_and_mark(
+            &mut content,
+            &mut selected,
+            &mut marked,
+            None,
+            "🎬a",
+            Some(2..3),
+        );
+        assert_eq!(content.as_ref(), "日a🎬a");
+        assert_eq!(selected, 8..9);
+        assert_eq!(&content[selected], "a");
+        assert_eq!(marked, Some(4..9));
     }
 }

@@ -117,7 +117,7 @@ impl Renderer {
     fn wants_draw(&self) -> bool {
         let redraw = self.redraw.swap(false, Ordering::AcqRel);
         let update = self.update.swap(false, Ordering::AcqRel);
-        let render = self.render.lock().unwrap();
+        let render = self.render.lock().unwrap_or_else(|e| e.into_inner());
         if render.0.is_null() {
             return false;
         }
@@ -131,7 +131,7 @@ impl Renderer {
     /// Renders into the framebuffer bound by Core Animation (its context is
     /// current and locked while the layer draws).
     fn draw(&self) {
-        let render = self.render.lock().unwrap();
+        let render = self.render.lock().unwrap_or_else(|e| e.into_inner());
         if render.0.is_null() {
             return;
         }
@@ -170,20 +170,26 @@ impl Renderer {
 
     /// Frees mpv's render context; it must go before mpv itself does.
     fn free(&self) {
-        let mut render = self.render.lock().unwrap();
-        if render.0.is_null() {
-            return;
-        }
+        // Lock CGL before `render` to match Core Animation's draw/canDraw lock order.
         unsafe {
             CGLLockContext(self.cgl);
-            let previous = CGLGetCurrentContext();
-            CGLSetCurrentContext(self.cgl);
-            sys::mpv_render_context_set_update_callback(render.0, None, ptr::null_mut());
-            sys::mpv_render_context_free(render.0);
-            CGLSetCurrentContext(previous);
+        }
+        {
+            let mut render = self.render.lock().unwrap_or_else(|e| e.into_inner());
+            if !render.0.is_null() {
+                unsafe {
+                    let previous = CGLGetCurrentContext();
+                    CGLSetCurrentContext(self.cgl);
+                    sys::mpv_render_context_set_update_callback(render.0, None, ptr::null_mut());
+                    sys::mpv_render_context_free(render.0);
+                    CGLSetCurrentContext(previous);
+                }
+                render.0 = ptr::null_mut();
+            }
+        }
+        unsafe {
             CGLUnlockContext(self.cgl);
         }
-        render.0 = ptr::null_mut();
     }
 }
 
@@ -479,11 +485,83 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send![self.layer, setAsynchronous: NO];
+        }
         self.renderer.free();
         unsafe {
             let _: () = msg_send![self.view, removeFromSuperview];
             let _: () = msg_send![self.view, release];
             let _: () = msg_send![self.layer, release];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn free_does_not_deadlock_with_draw_thread() {
+        let mpv = Mpv::with_initializer(|init| {
+            Host::configure(&init)?;
+            init.set_option("ao", "null")?;
+            Ok(())
+        })
+        .unwrap();
+        let (cgl, pixel_format) = create_gl_context().unwrap();
+        let render = create_render_context(&mpv, cgl).unwrap();
+        let renderer = Arc::new(Renderer {
+            cgl,
+            pixel_format,
+            render: Mutex::new(RenderContext(render)),
+            update: AtomicBool::new(false),
+            redraw: AtomicBool::new(true),
+        });
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (done_a_tx, done_a_rx) = mpsc::channel();
+        let (done_b_tx, done_b_rx) = mpsc::channel();
+
+        // Thread A mirrors Core Animation: holds CGLLockContext across wants_draw().
+        let r_a = renderer.clone();
+        let thread_a = thread::spawn(move || {
+            unsafe {
+                CGLLockContext(r_a.cgl);
+            }
+            locked_tx.send(()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let _ = r_a.wants_draw();
+            unsafe {
+                CGLUnlockContext(r_a.cgl);
+            }
+            let _ = done_a_tx.send(());
+        });
+
+        locked_rx.recv().unwrap();
+
+        // Thread B mirrors Host::drop on the main thread calling Renderer::free().
+        let r_b = renderer.clone();
+        let thread_b = thread::spawn(move || {
+            r_b.free();
+            let _ = done_b_tx.send(());
+        });
+
+        let timeout = Duration::from_secs(2);
+        let finished =
+            done_a_rx.recv_timeout(timeout).is_ok() && done_b_rx.recv_timeout(timeout).is_ok();
+        if !finished {
+            // Avoid tearing down mpv while the deadlocked threads still hold references.
+            std::mem::forget(mpv);
+            panic!("AB-BA deadlock between CGLLockContext and Renderer::render");
+        }
+
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+        drop(renderer);
+        drop(mpv);
     }
 }

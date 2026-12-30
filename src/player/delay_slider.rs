@@ -224,6 +224,11 @@ mod tests {
         let mut slider = slider();
         let delay = slider.drag(px(280.0));
         slider.release(delay);
+        // On headless CI runners OS animations are off, so release() skips the glide.
+        if motion::enabled() {
+            assert!(slider.glide.is_some());
+        }
+        slider.glide = Some((0.0, Instant::now()));
         // Grabbed again at once, the scale hasn't moved yet: the middle is
         // still about 0.
         assert!(slider.drag(px(200.0)).abs() < 0.2);

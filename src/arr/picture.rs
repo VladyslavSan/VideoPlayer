@@ -10,14 +10,24 @@
 use anyhow::{Context, Result, bail};
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 
+const MAX_DIMENSION: u16 = 8192;
+const MAX_PIXELS: u64 = 64_000_000;
+
 /// The picture as it should be saved.
 pub fn readable(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if !scans_split(&bytes) {
         return Ok(bytes);
     }
     let mut decoder = jpeg_decoder::Decoder::new(bytes.as_slice());
-    let pixels = decoder.decode().context("couldn't read the picture")?;
+    decoder.read_info().context("couldn't read the picture")?;
     let info = decoder.info().context("couldn't read the picture")?;
+    if info.width > MAX_DIMENSION
+        || info.height > MAX_DIMENSION
+        || u64::from(info.width) * u64::from(info.height) > MAX_PIXELS
+    {
+        bail!("picture is too large ({}x{})", info.width, info.height);
+    }
+    let pixels = decoder.decode().context("couldn't read the picture")?;
     let color = match info.pixel_format {
         jpeg_decoder::PixelFormat::RGB24 => ExtendedColorType::Rgb8,
         jpeg_decoder::PixelFormat::L8 => ExtendedColorType::L8,
@@ -41,7 +51,7 @@ fn scans_split(bytes: &[u8]) -> bool {
     }
     let mut colours = None;
     let mut at = 2;
-    while at + 4 <= bytes.len() {
+    while at + 2 <= bytes.len() {
         if bytes[at] != 0xFF {
             return false;
         }
@@ -51,8 +61,24 @@ fn scans_split(bytes: &[u8]) -> bool {
             at += 1;
             continue;
         }
+        // Standalone markers carry no length field.
+        match marker {
+            0x00 | 0xD9 => return false,
+            0x01 | 0xD0..=0xD8 => {
+                at += 2;
+                continue;
+            }
+            _ => {}
+        }
+        if at + 4 > bytes.len() {
+            return false;
+        }
         let length = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
-        let body = &bytes[(at + 4).min(bytes.len())..(at + 2 + length).min(bytes.len())];
+        if length < 2 {
+            return false;
+        }
+        let end = (at + 2).saturating_add(length).min(bytes.len());
+        let body = &bytes[at + 4..end];
         match marker {
             // Baseline and extended sequential frames.
             0xC0 | 0xC1 => colours = body.get(5).copied(),
@@ -62,7 +88,7 @@ fn scans_split(bytes: &[u8]) -> bool {
             0xDA => return matches!((colours, body.first()), (Some(all), Some(&n)) if n < all),
             _ => {}
         }
-        at += 2 + length;
+        at = end;
     }
     false
 }
@@ -123,5 +149,32 @@ mod tests {
                 assert!((i32::from(*got) - want).abs() < 12, "pixel {i}: {px:?}");
             }
         }
+    }
+
+    #[test]
+    fn scans_split_handles_short_segment_length() {
+        assert!(!scans_split(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn scans_split_handles_standalone_markers() {
+        assert!(!scans_split(&[0xFF, 0xD8, 0xFF, 0xD9, 0x00, 0x01]));
+        assert!(!scans_split(&[0xFF, 0xD8, 0xFF, 0xD0, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn readable_rejects_oversized_split_scan() {
+        // SOI + SOF0 (65535x65535, 3 components, 4:2:0) + SOS (1 component = split scan).
+        let header: &[u8] = &[
+            0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0x01, 0x22,
+            0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00,
+            0x00, 0x3F, 0x00,
+        ];
+        assert!(scans_split(header));
+        let err = readable(header.to_vec()).unwrap_err();
+        assert!(
+            err.to_string().contains("too large"),
+            "unexpected error: {err:#}"
+        );
     }
 }

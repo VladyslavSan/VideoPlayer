@@ -400,10 +400,32 @@ pub struct ImageRef {
     pub tag: String,
 }
 
+fn safe_tag(tag: &str) -> std::borrow::Cow<'_, str> {
+    if !tag.is_empty()
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        std::borrow::Cow::Borrowed(tag)
+    } else {
+        // Deterministic 64-bit FNV-1a hash keeps unsafe tags inside the cache dir.
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for byte in tag.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        std::borrow::Cow::Owned(format!("h-{hash:016x}"))
+    }
+}
+
 impl ImageRef {
     /// Tags change whenever the image does, so the file name doubles as a cache key.
     pub fn cache_path(&self, dir: &Path) -> PathBuf {
-        dir.join(format!("jf-{}-{}.jpg", self.kind.to_lowercase(), self.tag))
+        dir.join(format!(
+            "jf-{}-{}.jpg",
+            self.kind.to_lowercase(),
+            safe_tag(&self.tag)
+        ))
     }
 
     /// Cache file for a larger copy (details page backdrops).
@@ -411,7 +433,7 @@ impl ImageRef {
         dir.join(format!(
             "jf-{}-{width}-{}.jpg",
             self.kind.to_lowercase(),
-            self.tag
+            safe_tag(&self.tag)
         ))
     }
 }
@@ -910,6 +932,49 @@ mod tests {
         assert_eq!(
             normalize_url("https://example.com/jf/web/index.html#/home.html"),
             "https://example.com/jf"
+        );
+    }
+
+    #[test]
+    fn cache_path_stays_inside_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let thumbs = tmp.path().join("thumbs");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        let thumbs_canon = std::fs::canonicalize(&thumbs).unwrap();
+        for tag in ["/../../escaped", "../escaped", "..\\..\\escaped"] {
+            let image = ImageRef {
+                item_id: "1".into(),
+                kind: "Primary",
+                index: 0,
+                tag: tag.into(),
+            };
+            for target in [
+                image.cache_path(&thumbs),
+                image.cache_path_width(&thumbs, 1920),
+            ] {
+                std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                std::fs::write(&target, b"x").unwrap();
+                let target_canon = std::fs::canonicalize(&target).unwrap();
+                assert!(
+                    target_canon.starts_with(&thumbs_canon),
+                    "tag {tag:?} wrote outside thumbs dir: {}",
+                    target_canon.display()
+                );
+            }
+        }
+        let normal = ImageRef {
+            item_id: "1".into(),
+            kind: "Primary",
+            index: 0,
+            tag: "abc123".into(),
+        };
+        assert_eq!(
+            normal.cache_path(&thumbs),
+            thumbs.join("jf-primary-abc123.jpg")
+        );
+        assert_eq!(
+            normal.cache_path_width(&thumbs, 1920),
+            thumbs.join("jf-primary-1920-abc123.jpg")
         );
     }
 }
