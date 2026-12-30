@@ -41,11 +41,17 @@ impl Pause {
         self.since == since && !self.let_go
     }
 
-    /// A new stream carries the pause on from now.
-    fn restart(&mut self) -> Instant {
+    /// Whether the server has already been told this paused playback is over.
+    pub(super) fn is_let_go(&self) -> bool {
+        self.let_go
+    }
+
+    /// A new stream carries the pause on from now with a fresh baseline.
+    fn restart(&mut self) -> (Instant, Arc<Mutex<Option<UserData>>>) {
         self.since = Instant::now();
+        self.baseline = Arc::new(Mutex::new(None));
         self.let_go = false;
-        self.since
+        (self.since, self.baseline.clone())
     }
 }
 
@@ -279,12 +285,25 @@ impl NowPlaying {
     }
 
     /// A new stream (another quality) restarts the server's playback: a
-    /// pause carries on from now.
+    /// pause carries on from now with a refreshed server baseline.
     pub(super) fn restart_pause(&mut self, cx: &mut Context<Self>) {
-        let Some(pause) = self.active.as_mut().and_then(|a| a.pause.as_mut()) else {
+        let Some(active) = self.active.as_mut() else {
             return;
         };
-        let since = pause.restart();
+        let Some(pause) = active.pause.as_mut() else {
+            return;
+        };
+        let (since, baseline) = pause.restart();
+        let remote = match &active.source {
+            Some(Source::Jellyfin { server, id }) => Some(RemoteItem {
+                server: *server,
+                id: id.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(item) = remote {
+            self.read_baseline(item, baseline, cx);
+        }
         self.let_go_later(since, cx);
     }
 }
@@ -327,7 +346,9 @@ mod tests {
     fn a_new_stream_carries_the_pause_on() {
         let mut pause = Pause::starting_now();
         pause.let_go = true;
-        let since = pause.restart();
+        let (since, baseline) = pause.restart();
         assert!(pause.waits_since(since));
+        assert!(!pause.is_let_go());
+        assert!(baseline.lock().unwrap().is_none());
     }
 }

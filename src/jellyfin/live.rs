@@ -25,12 +25,38 @@ use super::{Client, ItemUserData};
 
 /// The server drops a client it hasn't heard from in 60 seconds.
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
+/// If nothing at all arrives from the server for this long (not even a Pong),
+/// assume a half-open connection and reconnect.
+const LIVENESS_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a read waits, so a stop request is noticed soon.
 const READ_POLL: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 /// Kept short, so a server that's back is noticed soon.
 const RETRY_MAX: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+struct AuthRejected(u16);
+
+impl std::fmt::Display for AuthRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "server rejected authentication (HTTP {}); stopping live updates",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AuthRejected {}
+
+fn is_auth_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<AuthRejected>().is_some()
+}
+
+fn is_liveness_expired(last_received: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_received) >= LIVENESS_TIMEOUT
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Change {
@@ -101,6 +127,9 @@ fn run(url: &str, auth: &str, stop: &AtomicBool, sender: &UnboundedSender<Change
                     eprintln!("[jellyfin] live updates: {message}");
                     last_error = message;
                 }
+                if is_auth_error(&e) {
+                    return;
+                }
             }
         }
         missed = true;
@@ -131,6 +160,7 @@ fn listen(
     }
     keep_alive(&mut socket)?;
     let mut last_sent = Instant::now();
+    let mut last_received = Instant::now();
     loop {
         if stopped() {
             let _ = socket.close(None);
@@ -138,25 +168,37 @@ fn listen(
         }
         if last_sent.elapsed() >= KEEP_ALIVE {
             keep_alive(&mut socket)?;
+            let _ = socket.send(Message::Ping(Vec::new().into()));
             last_sent = Instant::now();
         }
         match socket.read() {
-            Ok(Message::Text(text)) => match parse(text.as_str()) {
-                Some(Pushed::Change(change)) => {
-                    if !notify(change) {
-                        return Ok(());
+            Ok(Message::Text(text)) => {
+                last_received = Instant::now();
+                match parse(text.as_str()) {
+                    Some(Pushed::Change(change)) => {
+                        if !notify(change) {
+                            return Ok(());
+                        }
                     }
+                    Some(Pushed::KeepAlive) => {
+                        keep_alive(&mut socket)?;
+                        last_sent = Instant::now();
+                    }
+                    _ => {}
                 }
-                Some(Pushed::KeepAlive) => {
-                    keep_alive(&mut socket)?;
-                    last_sent = Instant::now();
-                }
-                _ => {}
-            },
+            }
             Ok(Message::Close(_)) => bail!("the server closed the connection"),
+            Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_)) => {
+                last_received = Instant::now();
+            }
             Ok(_) => {}
             Err(tungstenite::Error::Io(e))
-                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                if is_liveness_expired(last_received, Instant::now()) {
+                    bail!("live updates timed out (no response from server)");
+                }
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -196,8 +238,15 @@ fn connect(url: &str, auth: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>
     stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
     // The same socket: shortens reads once the handshake is done.
     let socket = stream.try_clone()?;
-    let (websocket, _) = tungstenite::client_tls_with_config(request, stream, None, None)
-        .map_err(|e| anyhow!("{e}"))?;
+    let (websocket, _) =
+        tungstenite::client_tls_with_config(request, stream, None, None).map_err(|e| match e {
+            tungstenite::HandshakeError::Failure(tungstenite::Error::Http(resp))
+                if matches!(resp.status().as_u16(), 401 | 403) =>
+            {
+                anyhow!(AuthRejected(resp.status().as_u16()))
+            }
+            other => anyhow!("{other}"),
+        })?;
     socket.set_read_timeout(Some(READ_POLL))?;
     Ok(websocket)
 }
@@ -295,5 +344,16 @@ mod tests {
             Some("2026-11-18T18:09:57.9751521Z")
         );
         assert_eq!(items[1].data.last_played_date, None);
+    }
+
+    #[test]
+    fn recognizes_auth_rejection_and_liveness_timeout() {
+        assert!(is_auth_error(&anyhow!(AuthRejected(401))));
+        assert!(is_auth_error(&anyhow!(AuthRejected(403))));
+        assert!(!is_auth_error(&anyhow!("connection reset")));
+
+        let start = Instant::now();
+        assert!(!is_liveness_expired(start, start + Duration::from_secs(89)));
+        assert!(is_liveness_expired(start, start + Duration::from_secs(90)));
     }
 }

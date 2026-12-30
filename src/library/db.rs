@@ -143,8 +143,10 @@ impl Db {
     }
 
     /// Runs `f` in one transaction, which makes bulk scans much faster.
+    /// `BEGIN IMMEDIATE` acquires the write lock up front so WAL readers
+    /// upgrading to writes wait on `busy_timeout` instead of failing fast.
     pub fn transaction<T>(&self, f: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
-        self.conn.execute_batch("BEGIN")?;
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match f(self) {
             Ok(value) => {
                 self.conn.execute_batch("COMMIT")?;
@@ -859,6 +861,38 @@ mod tests {
         let items = db.items()?;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].show.as_deref(), Some("Lost"));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_transactions_wait_instead_of_busy_failing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("library.db");
+        let db1 = Db::open(&path)?;
+        let db2 = Db::open(&path)?;
+        db1.add_root(Path::new("D:/Movies"))?;
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let path2 = path.clone();
+        let writer = std::thread::spawn(move || -> Result<()> {
+            let db = Db::open(&path2)?;
+            db.transaction(|db| {
+                let _ = db.roots()?;
+                entered_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                db.set_setting("k1", "v1")
+            })
+        });
+
+        entered_rx.recv().unwrap();
+        // With BEGIN DEFERRED, reading before writing here would fail with SQLITE_BUSY.
+        db2.transaction(|db| {
+            let _ = db.roots()?;
+            db.set_setting("k2", "v2")
+        })?;
+        writer.join().unwrap()?;
+        assert_eq!(db1.setting("k1")?.as_deref(), Some("v1"));
+        assert_eq!(db1.setting("k2")?.as_deref(), Some("v2"));
         Ok(())
     }
 }

@@ -147,12 +147,13 @@ impl Client {
 
     fn authorization_for(&self, device: &str) -> String {
         let device = encode_value(device);
+        let device_id = encode_value(&self.device_id);
         let mut value = format!(
-            r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{}", Version="{}""#,
-            self.device_id,
+            r#"MediaBrowser Client="{CLIENT_NAME}", Device="{device}", DeviceId="{device_id}", Version="{}""#,
             env!("CARGO_PKG_VERSION"),
         );
         if let Some(token) = &self.token {
+            let token = encode_value(token);
             value.push_str(&format!(r#", Token="{token}""#));
         }
         value
@@ -582,7 +583,7 @@ impl Client {
     pub fn stream_header(&self) -> Option<String> {
         self.token
             .as_ref()
-            .map(|t| format!(r#"Authorization: MediaBrowser Token="{t}""#))
+            .map(|t| format!(r#"Authorization: MediaBrowser Token="{}""#, encode_value(t)))
     }
 
     pub fn report(
@@ -829,6 +830,33 @@ mod tests {
         let let_go = body(None, true);
         assert!(let_go.get("PlaySessionId").is_none());
         assert_eq!(let_go["Failed"], true);
+    }
+
+    #[test]
+    fn authorization_and_stream_headers_encode_unsafe_characters() {
+        let mut client = Client::new("http://example.com", "dev\",id\r\n");
+        client.token = Some("abc\",X-Evil: 1\r\n".into());
+        let auth = client.authorization_for("PC");
+        assert!(auth.contains(r#"DeviceId="dev%22%2Cid%0D%0A""#), "{auth}");
+        assert!(
+            auth.contains(r#"Token="abc%22%2CX-Evil: 1%0D%0A""#),
+            "{auth}"
+        );
+        assert!(!auth.contains('\r') && !auth.contains('\n'));
+        let header = client.stream_header().unwrap();
+        assert_eq!(
+            header,
+            r#"Authorization: MediaBrowser Token="abc%22%2CX-Evil: 1%0D%0A""#
+        );
+        assert!(!header.contains(','));
+        assert!(!header.contains('\r') && !header.contains('\n'));
+
+        let mut clean = Client::new("http://example.com", "0123abcd-ef45");
+        clean.token = Some("deadbeef01234567".into());
+        assert_eq!(
+            clean.stream_header().as_deref(),
+            Some(r#"Authorization: MediaBrowser Token="deadbeef01234567""#)
+        );
     }
 
     /// Talks to Jellyfin's public demo server: `cargo test -- --ignored`.

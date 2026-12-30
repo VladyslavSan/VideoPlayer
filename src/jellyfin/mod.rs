@@ -503,14 +503,43 @@ impl BaseItem {
     }
 }
 
+fn cache_lock(path: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let locks = LOCKS.get_or_init(Mutex::default);
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(key).or_default().clone()
+}
+
+fn write_library_cache_unlocked(path: &Path, items: &[BaseItem]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("library");
+    let seq = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    let partial = path.with_file_name(format!("{name}.part-{}-{seq}", std::process::id()));
+    let bytes = serde_json::to_vec(items)?;
+    let result = (|| -> Result<()> {
+        std::fs::write(&partial, bytes)?;
+        std::fs::rename(&partial, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    result
+}
+
 /// Saves the library last fetched from a server, so it can be shown at once
 /// on the next start, and when the server can't be reached.
 pub fn save_library_cache(path: &Path, items: &[BaseItem]) -> Result<()> {
-    // Write then rename, so a crash never leaves a half-written cache.
-    let partial = path.with_extension("part");
-    std::fs::write(&partial, serde_json::to_vec(items)?)?;
-    std::fs::rename(&partial, path)?;
-    Ok(())
+    // Serialize per file and write to a unique temp file before renaming.
+    let lock = cache_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    write_library_cache_unlocked(path, items)
 }
 
 pub fn load_library_cache(path: &Path) -> Result<Vec<BaseItem>> {
@@ -527,6 +556,8 @@ pub fn cache_play_state(
     played: bool,
     now: i64,
 ) -> Result<()> {
+    let lock = cache_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut items = load_library_cache(path)?;
     let Some(item) = items.iter_mut().find(|i| i.id == item_id) else {
         return Ok(());
@@ -539,12 +570,14 @@ pub fn cache_play_state(
     };
     data.played |= played;
     data.last_played_date = Some(format_timestamp(now));
-    save_library_cache(path, &items)
+    write_library_cache_unlocked(path, &items)
 }
 
 /// Records play states pushed by the server (or read after playback) in
 /// the cached library, so the next start shows them before refreshing.
 pub fn cache_user_data(path: &Path, updates: &[ItemUserData]) -> Result<()> {
+    let lock = cache_lock(path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let mut items = load_library_cache(path)?;
     let mut changed = false;
     for update in updates {
@@ -556,7 +589,7 @@ pub fn cache_user_data(path: &Path, updates: &[ItemUserData]) -> Result<()> {
         }
     }
     if changed {
-        save_library_cache(path, &items)?;
+        write_library_cache_unlocked(path, &items)?;
     }
     Ok(())
 }
@@ -976,5 +1009,56 @@ mod tests {
             normal.cache_path_width(&thumbs, 1920),
             thumbs.join("jf-primary-1920-abc123.jpg")
         );
+    }
+
+    #[test]
+    fn concurrent_library_cache_writes_stay_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jf-1.json");
+        let item: BaseItem = serde_json::from_str(EPISODE).unwrap();
+        let item_id = item.id.clone();
+        save_library_cache(&path, std::slice::from_ref(&item)).unwrap();
+
+        let mut threads = Vec::new();
+        for t in 0..4_i32 {
+            let p = path.clone();
+            let it = item.clone();
+            let id = item_id.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..25_i32 {
+                    match (t + i) % 3 {
+                        0 => save_library_cache(&p, std::slice::from_ref(&it)).unwrap(),
+                        1 => cache_play_state(
+                            &p,
+                            &id,
+                            f64::from(i * 10),
+                            false,
+                            1_762_600_000 + i64::from(i),
+                        )
+                        .unwrap(),
+                        _ => cache_user_data(
+                            &p,
+                            &[ItemUserData {
+                                item_id: id.clone(),
+                                data: UserData {
+                                    playback_position_ticks: seconds_to_ticks(f64::from(i)),
+                                    played: false,
+                                    last_played_date: Some(format_timestamp(
+                                        1_762_600_000 + i64::from(i),
+                                    )),
+                                },
+                            }],
+                        )
+                        .unwrap(),
+                    }
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let loaded = load_library_cache(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, item_id);
     }
 }

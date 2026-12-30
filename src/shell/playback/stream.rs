@@ -5,6 +5,7 @@
 use gpui::Context;
 
 use super::NowPlaying;
+use super::pause::Pause;
 use crate::introdb;
 use crate::jellyfin::{Client, PlaySession, PlaybackReport, Quality};
 use crate::library::{AfterReport, Report, Source};
@@ -41,6 +42,7 @@ impl NowPlaying {
             return;
         };
         let old = active.session.clone();
+        let let_go = active.pause.as_ref().is_some_and(Pause::is_let_go);
         let session = PlaySession {
             id: PlaySession::new_id(),
             transcoding: quality.transcodes(),
@@ -58,16 +60,30 @@ impl NowPlaying {
         active.session = Some(session.clone());
         eprintln!("[jellyfin] quality {} ({})", quality.label(), session.id);
         // The old session stops (ending its transcode) and the new one starts.
+        // If a paused session was already let go, don't send Stopped with the
+        // stale position (it could overwrite progress made elsewhere).
         let source = Source::Jellyfin { server, id };
         let paused = active.pause.is_some();
         if let Some(old) = old {
-            let stopped = Report {
-                kind: PlaybackReport::Stopped,
-                position,
-                paused,
-                session: old,
-            };
-            self.report(&source, stopped, AfterReport::Nothing, cx);
+            if let_go {
+                if old.transcoding {
+                    self.library.update(cx, |library, cx| {
+                        library.queue_task(
+                            "ending the transcode",
+                            move || client.stop_transcoding(&old),
+                            cx,
+                        )
+                    });
+                }
+            } else {
+                let stopped = Report {
+                    kind: PlaybackReport::Stopped,
+                    position,
+                    paused,
+                    session: old,
+                };
+                self.report(&source, stopped, AfterReport::Nothing, cx);
+            }
         }
         let started = Report {
             kind: PlaybackReport::Started,
@@ -89,6 +105,9 @@ impl NowPlaying {
         cx: &mut Context<Self>,
     ) {
         let Some(user_id) = self.user_id(server, cx) else {
+            return;
+        };
+        let Some(expected_view) = self.active.as_ref().map(|a| a.view.entity_id()) else {
             return;
         };
         let source = Source::Jellyfin {
@@ -115,9 +134,10 @@ impl NowPlaying {
             // Older servers have no segments API; that's fine.
             let segments = segments.unwrap_or_default();
             this.update(cx, |this, cx| {
-                // Only for the video they were fetched for.
+                // Only for the player view they were fetched for (reopening
+                // the same item gets a new entity).
                 if let Some(active) = &mut this.active
-                    && active.source.as_ref() == Some(&source)
+                    && active.view.entity_id() == expected_view
                 {
                     let transcoding = active.session.as_ref().is_some_and(|s| s.transcoding);
                     let subtitles = info
@@ -139,7 +159,13 @@ impl NowPlaying {
             .ok();
         })
         .detach();
-        self.load_online_segments(client_for_lookup, user_id_for_lookup, source_for_lookup, cx);
+        self.load_online_segments(
+            client_for_lookup,
+            user_id_for_lookup,
+            source_for_lookup,
+            expected_view,
+            cx,
+        );
     }
 
     /// Intro, recap and credits times from the intro databases, for the
@@ -149,6 +175,7 @@ impl NowPlaying {
         client: Client,
         user_id: String,
         source: Source,
+        expected_view: gpui::EntityId,
         cx: &mut Context<Self>,
     ) {
         let Source::Jellyfin { id, .. } = &source else {
@@ -171,7 +198,7 @@ impl NowPlaying {
             };
             this.update(cx, |this, cx| {
                 if let Some(active) = &mut this.active
-                    && active.source.as_ref() == Some(&source)
+                    && active.view.entity_id() == expected_view
                 {
                     active.view.update(cx, |player, _| {
                         player.add_segments(SegmentSource::Online, segments);

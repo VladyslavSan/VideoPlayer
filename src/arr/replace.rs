@@ -73,6 +73,13 @@ pub struct Replacement {
     pub swapped: Option<i64>,
 }
 
+impl Replacement {
+    /// Whether a queue entry belongs to the release this replacement sent.
+    pub fn matches(&self, download: &Download) -> bool {
+        self.release.is_empty() || same_release(&download.release, &self.release)
+    }
+}
+
 /// What to do next about a replacement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -96,28 +103,50 @@ const SHOWS_UP_WITHIN: i64 = 30 * 60;
 const IMPORTS_WITHIN: i64 = 10 * 60;
 
 /// Refused only for not being better than the files there are: each file
-/// refused says "Not an upgrade…" (or "Not a Custom Format upgrade…"),
-/// besides the line saying some weren't imported. A file refused for
-/// anything else leaves it to be sorted out in the app.
+/// refused says "Not an upgrade…", "Not a Custom Format upgrade…", "Not a
+/// quality revision upgrade…", etc., besides the line saying some weren't
+/// imported. A file refused for anything else leaves it to be sorted out
+/// in the app.
 fn refused_as_no_better(download: &Download) -> bool {
     let says = |m: &String, what: &str| m.to_ascii_lowercase().contains(what);
-    let no_better = |m: &String| says(m, "upgrade");
+    let no_better = |m: &String| says(m, "not a") && says(m, "upgrade");
     let some_not_imported = |m: &String| says(m, "not imported or missing");
     download.state == State::ImportBlocked
         && download.messages.iter().any(no_better)
         && (download.messages.iter()).all(|m| no_better(m) || some_not_imported(m))
 }
 
+fn release_key(name: &str) -> String {
+    let trimmed = name.trim();
+    let base = [".mkv", ".mp4", ".nzb", ".torrent"]
+        .into_iter()
+        .find_map(|ext| trimmed.strip_suffix(ext))
+        .unwrap_or(trimmed);
+    base.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn same_release(a: &str, b: &str) -> bool {
+    let (ka, kb) = (release_key(a), release_key(b));
+    !ka.is_empty() && ka == kb
+}
+
 /// What to do next, with the target's downloads in the queue and its files
 /// now.
 pub fn step(replacement: &Replacement, downloads: &[Download], files: &[i64], now: i64) -> Step {
     let name = replacement.target.kind().name();
+    let matching: Vec<&Download> = downloads
+        .iter()
+        .filter(|d| replacement.matches(d))
+        .collect();
     let old_here: Vec<i64> = (replacement.old_files.iter())
         .copied()
         .filter(|id| files.contains(id))
         .collect();
     let new_here = files.iter().any(|id| !replacement.old_files.contains(id));
-    if let Some(refused) = downloads.iter().find(|d| refused_as_no_better(d)) {
+    if let Some(refused) = matching.iter().find(|d| refused_as_no_better(d)) {
         return match replacement.swapped {
             None => Step::Swap(old_here),
             Some(at) if now - at < IMPORTS_WITHIN => Step::Wait,
@@ -127,17 +156,17 @@ pub fn step(replacement: &Replacement, downloads: &[Download], files: &[i64], no
             )),
         };
     }
-    if let Some(blocked) = downloads.iter().find(|d| d.state == State::ImportBlocked) {
+    if let Some(blocked) = matching.iter().find(|d| d.state == State::ImportBlocked) {
         let why = blocked.messages.join(" ");
         return Step::Stuck(format!("{name} can't import it: {why}"));
     }
-    if downloads.iter().any(|d| d.state == State::Failed) {
+    if matching.iter().any(|d| d.state == State::Failed) {
         return match replacement.swapped {
             None => Step::Lost,
             Some(_) => Step::Stuck(format!("The download failed in {name}.")),
         };
     }
-    if !downloads.is_empty() {
+    if !matching.is_empty() {
         return Step::Wait;
     }
     if new_here {
@@ -358,5 +387,59 @@ mod tests {
         let r = replacement();
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<Replacement>(&json).unwrap(), r);
+    }
+
+    #[test]
+    fn unrelated_upgrade_wording_does_not_swap_old_files() {
+        let r = replacement();
+        let corrupt = [download(
+            State::ImportBlocked,
+            &["Failed to upgrade: corrupt archive"],
+        )];
+        assert!(matches!(step(&r, &corrupt, &[10], 2000), Step::Stuck(_)));
+    }
+
+    #[test]
+    fn unrelated_download_in_queue_does_not_swap_old_files() {
+        let r = replacement();
+        let mut other = download(
+            State::ImportBlocked,
+            &["Not an upgrade for existing movie file."],
+        );
+        other.release = "Weathering.With.You.2019.720p".into();
+        assert_eq!(step(&r, &[other], &[10], 1100), Step::Wait);
+    }
+
+    #[test]
+    fn custom_format_upgrade_refusal_matches_release_ignoring_separators() {
+        let r = replacement();
+        let mut refused = download(
+            State::ImportBlocked,
+            &["Not a Custom Format upgrade for existing movie file(s)."],
+        );
+        refused.release = "Weathering With You 2019 1080p.mkv".into();
+        assert_eq!(step(&r, &[refused], &[10], 2000), Step::Swap(vec![10]));
+    }
+
+    #[test]
+    fn quality_revision_upgrade_refusal_swaps_old_files() {
+        let r = replacement();
+        let refused = [download(
+            State::ImportBlocked,
+            &["Not a quality revision upgrade for existing movie file(s)."],
+        )];
+        assert_eq!(step(&r, &refused, &[10], 2000), Step::Swap(vec![10]));
+    }
+
+    #[test]
+    fn replacement_matches_only_its_release_or_any_when_empty() {
+        let mut r = replacement();
+        let same = download(State::Downloading, &[]);
+        let mut other = download(State::Downloading, &[]);
+        other.release = "Weathering.With.You.2019.720p".into();
+        assert!(r.matches(&same));
+        assert!(!r.matches(&other));
+        r.release.clear();
+        assert!(r.matches(&other));
     }
 }

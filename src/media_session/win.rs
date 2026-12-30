@@ -2,8 +2,8 @@
 //! headphone buttons and keyboard media keys reach the app through these,
 //! and the media flyout shows what's playing.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 use gpui::Window;
@@ -30,9 +30,10 @@ pub struct Controls {
     smtc: SystemMediaTransportControls,
     button_token: i64,
     position_token: i64,
-    /// Counts `show` calls, so a thumbnail that finishes loading after the
-    /// next video started isn't shown for it.
-    shown: Arc<AtomicU64>,
+    /// Serializes `DisplayUpdater` mutations and holds the generation counter
+    /// so a slow thumbnail load cannot race with `show`/`hide` or overwrite a
+    /// newer video's artwork.
+    display_lock: Arc<Mutex<u64>>,
 }
 
 fn window_hwnd(window: &Window) -> Result<HWND> {
@@ -92,12 +93,11 @@ impl Controls {
             smtc,
             button_token,
             position_token,
-            shown: Arc::default(),
+            display_lock: Arc::default(),
         })
     }
 
     pub fn show(&self, now: NowPlaying) -> Result<()> {
-        let generation = self.shown.fetch_add(1, Ordering::SeqCst) + 1;
         let smtc = &self.smtc;
         smtc.SetIsPlayEnabled(true)?;
         smtc.SetIsPauseEnabled(true)?;
@@ -106,26 +106,30 @@ impl Controls {
         smtc.SetIsNextEnabled(now.has_next)?;
         smtc.SetIsPreviousEnabled(now.has_previous)?;
 
-        let display = smtc.DisplayUpdater()?;
-        display.ClearAll()?;
-        display.SetType(MediaPlaybackType::Video)?;
-        let video = display.VideoProperties()?;
-        video.SetTitle(&HSTRING::from(now.title))?;
-        if let Some(subtitle) = now.subtitle {
-            video.SetSubtitle(&HSTRING::from(subtitle))?;
-        }
-        display.Update()?;
-        smtc.SetPlaybackStatus(MediaPlaybackStatus::Changing)?;
-        smtc.SetIsEnabled(true)?;
+        let (display, generation) = {
+            let mut guard = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard += 1;
+            let generation = *guard;
+            let display = smtc.DisplayUpdater()?;
+            display.ClearAll()?;
+            display.SetType(MediaPlaybackType::Video)?;
+            let video = display.VideoProperties()?;
+            video.SetTitle(&HSTRING::from(now.title))?;
+            if let Some(subtitle) = now.subtitle {
+                video.SetSubtitle(&HSTRING::from(subtitle))?;
+            }
+            display.Update()?;
+            smtc.SetPlaybackStatus(MediaPlaybackStatus::Changing)?;
+            smtc.SetIsEnabled(true)?;
+            (display, generation)
+        };
 
         if let Some(thumb) = now.thumb.filter(|p| p.is_file()) {
             // Opening the file is asynchronous; wait for it off the UI thread.
-            let path = HSTRING::from(thumb.as_os_str());
-            let shown = self.shown.clone();
+            let path = HSTRING::from(winrt_path(thumb));
+            let display_lock = self.display_lock.clone();
             std::thread::spawn(move || {
-                if let Err(e) = set_thumbnail(&display, &path, || {
-                    shown.load(Ordering::SeqCst) == generation
-                }) {
+                if let Err(e) = set_thumbnail(&display, &path, &display_lock, generation) {
                     eprintln!("[media] thumbnail: {e}");
                 }
             });
@@ -156,7 +160,8 @@ impl Controls {
     }
 
     pub fn hide(&self) -> Result<()> {
-        self.shown.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        *guard += 1;
         self.smtc.SetPlaybackStatus(MediaPlaybackStatus::Closed)?;
         let display = self.smtc.DisplayUpdater()?;
         display.ClearAll()?;
@@ -166,14 +171,26 @@ impl Controls {
     }
 }
 
+/// Converts a local path to a canonical Windows path without the `\\?\` prefix
+/// so `StorageFile::GetFileFromPathAsync` accepts relative or `/`-separated paths.
+fn winrt_path(path: &Path) -> String {
+    let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = full.to_string_lossy();
+    text.strip_prefix(r"\\?\")
+        .unwrap_or(&text)
+        .replace('/', r"\")
+}
+
 fn set_thumbnail(
     display: &SystemMediaTransportControlsDisplayUpdater,
     path: &HSTRING,
-    current: impl Fn() -> bool,
+    display_lock: &Mutex<u64>,
+    generation: u64,
 ) -> windows::core::Result<()> {
     let file = StorageFile::GetFileFromPathAsync(path)?.get()?;
     let stream = RandomAccessStreamReference::CreateFromFile(&file)?;
-    if current() {
+    let guard = display_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == generation {
         display.SetThumbnail(&stream)?;
         display.Update()?;
     }

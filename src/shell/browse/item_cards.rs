@@ -67,7 +67,7 @@ impl Pages {
             watched: item.watched,
             highlight: ringed,
         };
-        let open_details = !item.is_episode() && prefix != "continue";
+        let open_details = !item.is_episode() && !is_continue_row(prefix);
         let (click_key, menu_key) = (key.clone(), key.clone());
         let mut clicks = Clicks::new(move |this: &mut Self, _, cx| {
             if open_details {
@@ -111,6 +111,10 @@ impl Pages {
             });
         self.cards.card(card, clicks, cx)
     }
+}
+
+fn is_continue_row(prefix: &str) -> bool {
+    prefix == "continue" || prefix.ends_with("-continue")
 }
 
 #[cfg(test)]
@@ -178,5 +182,14 @@ mod tests {
         let heat = movie("Heat", None);
         assert_eq!(item_card_id("movie", &heat).as_ref(), "movie-jf-1-Heat");
         assert_eq!(show_card_id("all", "Dark").as_ref(), "all-show-Dark");
+    }
+
+    #[test]
+    fn continue_rows_are_recognized_by_prefix_or_suffix() {
+        assert!(is_continue_row("continue"));
+        assert!(is_continue_row("home-continue"));
+        assert!(is_continue_row("source-1-continue"));
+        assert!(!is_continue_row("home-latest"));
+        assert!(!is_continue_row("grid"));
     }
 }

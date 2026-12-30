@@ -415,7 +415,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        let index = last_layout.index_for_x(point.x - line_point.x)?;
+        let index = last_layout.closest_index_for_x(line_point.x);
         Some(self.offset_to_utf16(self.display_to_content(index)))
     }
 }

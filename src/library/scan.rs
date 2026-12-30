@@ -50,35 +50,37 @@ pub fn scan_root(db: &Db, root: &Path) -> Result<ScanStats> {
     if !root.is_dir() {
         bail!("{} is not available", root.display());
     }
+    // Collect filesystem metadata before opening the SQLite write transaction.
+    let mut files = Vec::new();
+    let mut present = HashSet::new();
+    let walker = WalkDir::new(root)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|e| !is_skipped_dir(e))
+        .filter_map(Result::ok);
+    for entry in walker {
+        let path = entry.path();
+        if !entry.file_type().is_file() || !is_video(path) || is_sample(path) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        present.insert(path_key(path));
+        files.push(FileInfo {
+            path: path.to_path_buf(),
+            size: meta.len(),
+            mtime,
+            parsed: parse_path(path),
+        });
+    }
     db.transaction(|db| {
-        let mut present = HashSet::new();
-        let walker = WalkDir::new(root)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|e| !is_skipped_dir(e))
-            .filter_map(Result::ok);
-        for entry in walker {
-            let path = entry.path();
-            if !entry.file_type().is_file() || !is_video(path) || is_sample(path) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            let mtime = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            db.upsert_file(
-                root,
-                &FileInfo {
-                    path: path.to_path_buf(),
-                    size: meta.len(),
-                    mtime,
-                    parsed: parse_path(path),
-                },
-            )?;
-            present.insert(path_key(path));
+        for file in &files {
+            db.upsert_file(root, file)?;
         }
         let removed = db.remove_missing(root, &present)?;
         Ok(ScanStats {

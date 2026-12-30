@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,9 @@ const WIDTH: u32 = 384;
 /// How long to wait for the hidden player to open the video or to seek.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const SEEK_TIMEOUT: Duration = Duration::from_secs(8);
+const CANCEL_POLL: Duration = Duration::from_millis(100);
+
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct State {
@@ -38,6 +42,13 @@ pub struct Previews {
     dir: PathBuf,
     requests: Sender<u32>,
     state: Arc<Mutex<State>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Previews {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 fn slot(time: f64) -> u32 {
@@ -50,17 +61,20 @@ fn slot_path(dir: &Path, slot: u32) -> PathBuf {
 
 impl Previews {
     /// Starts the hidden player for `source` (with `http_header` on its
-    /// requests). Snapshots go into `dir`, which is emptied first and
-    /// removed when this is dropped.
+    /// requests). Each session writes into its own subdirectory under `dir`
+    /// and removes only that subdirectory when its worker exits.
     pub fn start(source: &str, http_header: Option<&str>, dir: PathBuf) -> Self {
-        let _ = fs::remove_dir_all(&dir);
+        let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+        let session_dir = dir.join(format!("s-{}-{session}", std::process::id()));
         let (requests, receiver) = channel();
         let state = Arc::new(Mutex::new(State::default()));
+        let cancelled = Arc::new(AtomicBool::new(false));
         let worker = Worker {
             source: crate::net::direct_url(source),
             http_header: http_header.map(str::to_string),
-            dir: dir.clone(),
+            dir: session_dir.clone(),
             state: state.clone(),
+            cancelled: cancelled.clone(),
         };
         std::thread::Builder::new()
             .name("previews".into())
@@ -73,9 +87,10 @@ impl Previews {
             })
             .ok();
         Self {
-            dir,
+            dir: session_dir,
             requests,
             state,
+            cancelled,
         }
     }
 
@@ -99,6 +114,7 @@ struct Worker {
     http_header: Option<String>,
     dir: PathBuf,
     state: Arc<Mutex<State>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Worker {
@@ -107,9 +123,15 @@ impl Worker {
         let Ok(mut wanted) = requests.recv() else {
             return Ok(());
         };
+        if self.cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         fs::create_dir_all(&self.dir)?;
         let hidden = self.open()?;
         loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
             // Only the latest request matters.
             while let Ok(newer) = requests.try_recv() {
                 wanted = newer;
@@ -121,6 +143,10 @@ impl Worker {
                         if let Ok(mut state) = self.state.lock() {
                             state.ready.insert(wanted);
                         }
+                    }
+                    Err(e) if self.cancelled.load(Ordering::Acquire) => {
+                        let _ = e;
+                        return Ok(());
                     }
                     Err(e) => eprintln!("[previews] at {}s: {e:#}", f64::from(wanted) * STEP),
                 }
@@ -159,7 +185,7 @@ impl Worker {
             .mpv
             .command("loadfile", &[&self.source])
             .map_err(|e| anyhow!("opening the video for previews: {e}"))?;
-        wait_for(&hidden.mpv, OPEN_TIMEOUT, |e| {
+        wait_for(&hidden.mpv, OPEN_TIMEOUT, &self.cancelled, |e| {
             matches!(e, Event::PlaybackRestart)
         })?;
         Ok(hidden)
@@ -171,7 +197,9 @@ impl Worker {
         let time = format!("{:.3}", f64::from(slot) * STEP);
         mpv.command("seek", &[&time, "absolute+keyframes"])
             .map_err(|e| anyhow!("seeking: {e}"))?;
-        wait_for(mpv, SEEK_TIMEOUT, |e| matches!(e, Event::PlaybackRestart))?;
+        wait_for(mpv, SEEK_TIMEOUT, &self.cancelled, |e| {
+            matches!(e, Event::PlaybackRestart)
+        })?;
         // Written under another name, then renamed: a half-written file is
         // never shown.
         let partial = path.with_extension("part.jpg");
@@ -183,14 +211,22 @@ impl Worker {
     }
 }
 
-fn wait_for(mpv: &Mpv, timeout: Duration, done: impl Fn(&Event) -> bool) -> Result<()> {
+fn wait_for(
+    mpv: &Mpv,
+    timeout: Duration,
+    cancelled: &AtomicBool,
+    done: impl Fn(&Event) -> bool,
+) -> Result<()> {
     let until = Instant::now() + timeout;
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(anyhow!("cancelled"));
+        }
         let left = until.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Err(anyhow!("timed out"));
         }
-        match mpv.wait_event(left.as_secs_f64()) {
+        match mpv.wait_event(left.min(CANCEL_POLL).as_secs_f64()) {
             Some(Ok(event)) if done(&event) => return Ok(()),
             Some(Ok(Event::EndFile(_))) => return Err(anyhow!("the video couldn't be opened")),
             Some(Ok(Event::Shutdown)) => return Err(anyhow!("the preview player stopped")),
@@ -222,6 +258,7 @@ mod tests {
             http_header: None,
             dir: dir.path().to_path_buf(),
             state: Arc::default(),
+            cancelled: Arc::default(),
         };
         let hidden = worker.open().expect("the preview player opens the clip");
         let out = slot_path(dir.path(), 0);
@@ -232,5 +269,19 @@ mod tests {
             crate::test_clip::jpeg_size(&out),
             Some((WIDTH, WIDTH * 3 / 4))
         );
+    }
+
+    #[test]
+    fn sessions_use_distinct_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let first = Previews::start("nonexistent-a.mkv", None, parent.path().to_path_buf());
+        let second = Previews::start("nonexistent-b.mkv", None, parent.path().to_path_buf());
+        assert_ne!(first.dir, second.dir);
+        fs::create_dir_all(&second.dir).unwrap();
+        let keep = slot_path(&second.dir, 0);
+        fs::write(&keep, b"jpg").unwrap();
+        drop(first);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(keep.exists(), "dropping old session wiped new session dir");
     }
 }

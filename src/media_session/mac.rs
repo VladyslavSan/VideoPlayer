@@ -2,6 +2,7 @@
 //! buttons, media keys, Control Center), through souvlaki.
 
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -77,7 +78,7 @@ impl Controls {
                 title: Some(&info.title),
                 artist: info.subtitle.as_deref(),
                 cover_url: info.cover_url.as_deref(),
-                duration: (duration > 0.0).then(|| Duration::from_secs_f64(duration)),
+                duration: (duration > 0.0).then(|| safe_duration(duration)).flatten(),
                 ..Default::default()
             })
             .map_err(|e| anyhow!("{e}"))
@@ -99,10 +100,7 @@ impl Controls {
         *self.info.borrow_mut() = Some(Info {
             title: now.title.to_string(),
             subtitle: now.subtitle.map(str::to_string),
-            cover_url: now
-                .thumb
-                .filter(|p| p.is_file())
-                .map(|p| format!("file://{}", p.display())),
+            cover_url: now.thumb.filter(|p| p.is_file()).map(file_url),
         });
         self.duration.set(0.0);
         self.send_metadata()
@@ -118,7 +116,7 @@ impl Controls {
             self.duration.set(duration);
             self.send_metadata()?;
         }
-        let progress = Some(MediaPosition(Duration::from_secs_f64(position)));
+        let progress = safe_duration(position).map(MediaPosition);
         self.controls
             .borrow_mut()
             .set_playback(if playing {
@@ -139,5 +137,50 @@ impl Controls {
             controls.detach().map_err(|e| anyhow!("{e}"))?;
         }
         Ok(())
+    }
+}
+
+fn safe_duration(seconds: f64) -> Option<Duration> {
+    Duration::try_from_secs_f64(seconds).ok()
+}
+
+/// Percent-encodes a local path into a `file://` URL so spaces (such as
+/// `Application Support`) and reserved characters parse cleanly in `NSURL`.
+fn file_url(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len() + 16);
+    out.push_str("file://");
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_url_escapes_spaces_and_reserved_bytes() {
+        assert_eq!(
+            file_url(Path::new(
+                "/Users/me/Library/Application Support/VideoPlayer/thumbs/a#1 50%.jpg"
+            )),
+            "file:///Users/me/Library/Application%20Support/VideoPlayer/thumbs/a%231%2050%25.jpg"
+        );
+    }
+
+    #[test]
+    fn safe_duration_rejects_non_finite_and_negative_values() {
+        assert_eq!(safe_duration(f64::NAN), None);
+        assert_eq!(safe_duration(f64::INFINITY), None);
+        assert_eq!(safe_duration(-1.0), None);
+        assert_eq!(safe_duration(1e300), None);
+        assert_eq!(safe_duration(42.5), Some(Duration::from_secs_f64(42.5)));
     }
 }

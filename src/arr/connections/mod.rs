@@ -4,6 +4,7 @@
 //! store, and both go when the server is signed out of. `Connections` keeps
 //! them in step with the signed-in servers; pages read its `Apps`.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -34,6 +35,8 @@ pub struct Connections {
     library: Entity<Library>,
     /// What is known now; copied when it changes, as pages hold on to it.
     apps: Rc<Apps>,
+    next_check: u64,
+    active_checks: HashMap<Id, u64>,
 }
 
 impl EventEmitter<Event> for Connections {}
@@ -49,7 +52,15 @@ impl Connections {
             profile,
             library,
             apps: Rc::default(),
+            next_check: 0,
+            active_checks: HashMap::new(),
         }
+    }
+
+    fn bump_check(&mut self, id: Id) -> u64 {
+        self.next_check += 1;
+        self.active_checks.insert(id, self.next_check);
+        self.next_check
     }
 
     /// Every signed-in server's apps, as of now.
@@ -98,6 +109,8 @@ impl Connections {
 
     /// Takes a server's app out of use: its address and key are deleted.
     pub fn remove(&mut self, id: Id, cx: &mut Context<Self>) {
+        // Invalidate any in-flight check so it cannot re-save removed credentials.
+        self.bump_check(id);
         let catalog = self.library.read(cx).catalog();
         let Some(server) = catalog.server(id.server) else {
             return;
@@ -132,6 +145,8 @@ impl Connections {
         let catalog = self.library.read(cx).catalog();
         let servers = catalog.servers();
         Rc::make_mut(&mut self.apps).keep_servers(servers);
+        self.active_checks
+            .retain(|id, _| servers.iter().any(|s| s.id == id.server));
         self.move_single_connections(servers);
         for id in self.apps.unknown(servers) {
             let Some(server) = catalog.server(id.server) else {
@@ -192,6 +207,7 @@ impl Connections {
         let Some(entry) = save.clone().or_else(|| connection.saved.clone()) else {
             return;
         };
+        let generation = self.bump_check(id);
         self.set_status(id, Status::Testing, cx);
         let client = Client::new(id.kind, &entry.url, &entry.key);
         cx.spawn(async move |this, cx| {
@@ -199,8 +215,10 @@ impl Connections {
                 .background_executor()
                 .spawn(async move { client.status() })
                 .await;
-            this.update(cx, |this, cx| this.checked(id, &answer, save, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.checked(id, generation, &answer, save, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -210,10 +228,14 @@ impl Connections {
     fn checked(
         &mut self,
         id: Id,
+        generation: u64,
         answer: &Result<arr::Status>,
         save: Option<Saved>,
         cx: &mut Context<Self>,
     ) {
+        if self.active_checks.get(&id).copied() != Some(generation) {
+            return;
+        }
         let catalog = self.library.read(cx).catalog();
         let Some(server) = catalog.server(id.server) else {
             return;

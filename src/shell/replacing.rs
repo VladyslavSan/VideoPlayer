@@ -340,7 +340,11 @@ fn advance(
         }
         client.import_finished()?;
     }
-    Ok((step, downloads))
+    let matching = downloads
+        .into_iter()
+        .filter(|d| replacement.matches(d))
+        .collect();
+    Ok((step, matching))
 }
 
 #[cfg(test)]

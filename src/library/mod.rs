@@ -64,6 +64,8 @@ pub struct Library {
     play_states: sync::PlayStates,
     /// Changes the servers haven't got yet.
     outbox: outbox::Outbox,
+    /// Sleeping retry timer for the outbox (dropped to wake up immediately).
+    outbox_timer: Option<gpui::Task<()>>,
     reports: reports::Reports,
 }
 
@@ -82,6 +84,7 @@ impl Library {
             live: live::Live::default(),
             play_states: sync::PlayStates::default(),
             outbox: outbox::Outbox::default(),
+            outbox_timer: None,
             reports: reports::Reports::default(),
         };
         library.reload(cx);

@@ -4,6 +4,7 @@
 //! connection nor closing the app loses it. They go out once the server
 //! answers again, unless the item was played elsewhere since.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -47,7 +48,9 @@ pub(super) struct Outbox {
     changes: Vec<Undelivered>,
     /// The number the last change was given.
     sequence: u64,
-    /// A round of sending is waiting or under way.
+    /// Sequences currently being sent (by a direct request or an active round).
+    in_flight: HashSet<u64>,
+    /// An active background delivery round is executing right now.
     delivering: bool,
 }
 
@@ -62,6 +65,7 @@ impl Outbox {
                 .max()
                 .unwrap_or(0),
             changes,
+            in_flight: HashSet::new(),
             delivering: false,
         }
     }
@@ -78,12 +82,32 @@ impl Outbox {
         self.changes.is_empty()
     }
 
+    fn has_pending(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|change| !self.in_flight.contains(&change.sequence))
+    }
+
+    fn ready_to_deliver(&self) -> Vec<Undelivered> {
+        self.changes
+            .iter()
+            .filter(|change| !self.in_flight.contains(&change.sequence))
+            .cloned()
+            .collect()
+    }
+
     /// Adds a change made at `at` (Unix seconds), in place of any older one
     /// for the same item. Returns its number, to cross it off by.
     fn remember(&mut self, server: i64, item: &str, change: Change, at: i64) -> u64 {
         self.sequence += 1;
-        self.changes
-            .retain(|known| !(known.server == server && known.item == item));
+        let in_flight = &mut self.in_flight;
+        self.changes.retain(|known| {
+            let replace = known.server == server && known.item == item;
+            if replace {
+                in_flight.remove(&known.sequence);
+            }
+            !replace
+        });
         self.changes.push(Undelivered {
             server,
             item: item.to_string(),
@@ -91,11 +115,18 @@ impl Outbox {
             at,
             sequence: self.sequence,
         });
+        self.in_flight.insert(self.sequence);
         self.sequence
+    }
+
+    /// Marks an in-flight change as waiting for retry after an offline error.
+    fn mark_pending(&mut self, sequence: u64) {
+        self.in_flight.remove(&sequence);
     }
 
     /// Crosses a change off. False if it was already gone.
     fn forget(&mut self, sequence: u64) -> bool {
+        self.in_flight.remove(&sequence);
         let before = self.changes.len();
         self.changes.retain(|change| change.sequence != sequence);
         self.changes.len() != before
@@ -105,6 +136,8 @@ impl Outbox {
     fn keep_servers(&mut self, servers: &[i64]) {
         self.changes
             .retain(|change| servers.contains(&change.server));
+        let in_flight = &mut self.in_flight;
+        in_flight.retain(|seq| self.changes.iter().any(|change| change.sequence == *seq));
     }
 }
 
@@ -146,6 +179,7 @@ impl Library {
         cx: &mut Context<Self>,
     ) {
         if jellyfin::is_offline(error) {
+            self.outbox.mark_pending(sequence);
             self.deliver_soon(RETRY, cx);
         } else {
             self.forget(sequence);
@@ -170,23 +204,35 @@ impl Library {
         }
     }
 
-    /// The server answered again (or might have): send what's waiting now.
+    /// The server answered again (or might have): send what's waiting now,
+    /// waking up a sleeping retry timer immediately.
     pub(super) fn deliver_now(&mut self, cx: &mut Context<Self>) {
-        if !self.outbox.is_empty() {
-            self.deliver_soon(Duration::ZERO, cx);
+        if !self.outbox.has_pending() {
+            return;
         }
+        self.outbox_timer = None;
+        self.deliver_soon(Duration::ZERO, cx);
     }
 
     fn deliver_soon(&mut self, wait: Duration, cx: &mut Context<Self>) {
-        if self.outbox.delivering {
+        if self.outbox.delivering || self.outbox_timer.is_some() {
             return;
         }
-        self.outbox.delivering = true;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let Ok(round) = this.update(cx, |this, _| this.delivery_round()) else {
+        let task = cx.spawn(async move |this, cx| {
+            if !wait.is_zero() {
+                cx.background_executor().timer(wait).await;
+            }
+            let Ok(round) = this.update(cx, |this, _| {
+                this.outbox_timer = None;
+                let round = this.delivery_round();
+                this.outbox.delivering = !round.is_empty();
+                round
+            }) else {
                 return;
             };
+            if round.is_empty() {
+                return;
+            }
             let results = cx
                 .background_executor()
                 .spawn(async move {
@@ -200,23 +246,33 @@ impl Library {
                 })
                 .await;
             this.update(cx, |this, cx| this.delivered(results, cx)).ok();
-        })
-        .detach();
+        });
+        if wait.is_zero() {
+            task.detach();
+        } else {
+            self.outbox_timer = Some(task);
+        }
     }
 
-    /// Every waiting change whose server is still signed in, ready to send.
-    fn delivery_round(&self) -> Vec<Delivery> {
-        self.outbox
-            .changes
-            .iter()
-            .filter_map(|change| {
-                Some(Delivery {
-                    client: self.client(change.server)?,
-                    user_id: self.catalog.user_id(change.server)?,
-                    change: change.clone(),
-                })
-            })
-            .collect()
+    /// Pending (non-in-flight) changes whose server is still signed in.
+    fn delivery_round(&mut self) -> Vec<Delivery> {
+        let ready = self.outbox.ready_to_deliver();
+        let mut deliveries = Vec::new();
+        for change in ready {
+            let (Some(client), Some(user_id)) = (
+                self.client(change.server),
+                self.catalog.user_id(change.server),
+            ) else {
+                continue;
+            };
+            self.outbox.in_flight.insert(change.sequence);
+            deliveries.push(Delivery {
+                client,
+                user_id,
+                change,
+            });
+        }
+        deliveries
     }
 
     /// Takes in how a round of sending went, and plans the next if needed.
@@ -234,7 +290,10 @@ impl Library {
                     self.forget(change.sequence);
                     eprintln!("[jellyfin] dropped a change: played elsewhere since");
                 }
-                Err(e) if jellyfin::is_offline(&e) => offline = true,
+                Err(e) if jellyfin::is_offline(&e) => {
+                    self.outbox.mark_pending(change.sequence);
+                    offline = true;
+                }
                 Err(e) => {
                     eprintln!("[jellyfin] sending a change made while offline: {e:#}");
                     self.forget(change.sequence);
@@ -245,7 +304,7 @@ impl Library {
         let servers: Vec<i64> = self.catalog.servers().iter().map(|s| s.id).collect();
         self.outbox.keep_servers(&servers);
         self.save_outbox();
-        if offline || !self.outbox.is_empty() {
+        if offline || self.outbox.has_pending() {
             self.deliver_soon(RETRY, cx);
         }
         cx.notify();
@@ -373,8 +432,26 @@ mod tests {
         outbox.remember(1, "e837", Change::Watched(true), 1_763_490_050);
 
         let mut back = Outbox::from_json(&outbox.to_json());
-        assert_eq!(back, outbox);
+        assert_eq!(back.changes, outbox.changes);
+        assert_eq!(back.sequence, outbox.sequence);
         assert_eq!(back.remember(1, "e838", Change::Watched(false), 0), 3);
+    }
+
+    #[test]
+    fn in_flight_changes_are_skipped_until_marked_pending() {
+        let mut outbox = Outbox::default();
+        let seq = outbox.remember(1, "film", Change::Watched(true), 10);
+        assert!(!outbox.has_pending());
+        assert!(outbox.ready_to_deliver().is_empty());
+
+        outbox.mark_pending(seq);
+        assert!(outbox.has_pending());
+        assert_eq!(outbox.ready_to_deliver().len(), 1);
+
+        // Loaded from disk after restart: all entries are immediately pending.
+        let restored = Outbox::from_json(&outbox.to_json());
+        assert!(restored.has_pending());
+        assert_eq!(restored.ready_to_deliver().len(), 1);
     }
 
     #[test]

@@ -77,8 +77,9 @@ pub(super) struct NowPlaying {
     profile: Profile,
     library: Entity<Library>,
     active: Option<Active>,
-    /// The item whose resume point is being asked from the server.
-    starting: Option<String>,
+    /// Monotonic counter for pending `play()` lookups so a newer click,
+    /// local play, or close supersedes any in-flight Jellyfin fetch.
+    start_generation: u64,
     /// The system's media controls, set up with the first video.
     media: Option<Rc<MediaSession>>,
 }
@@ -94,9 +95,14 @@ impl NowPlaying {
             profile,
             library,
             active: None,
-            starting: None,
+            start_generation: 0,
             media: None,
         }
+    }
+
+    fn next_start(&mut self) -> u64 {
+        self.start_generation += 1;
+        self.start_generation
     }
 
     /// The open video's player, to draw.
@@ -161,6 +167,7 @@ impl NowPlaying {
 
     /// Plays a file that isn't in the library (named on the command line).
     pub(super) fn play_file(&mut self, file: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.next_start();
         let title = Path::new(&file)
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -211,10 +218,7 @@ impl NowPlaying {
         else {
             return self.play_at(item, StartAt::ResumePoint, window, cx);
         };
-        if self.starting.is_some() {
-            return;
-        }
-        self.starting = Some(item.key());
+        let generation = self.next_start();
         let id = id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let fresh = cx
@@ -222,7 +226,9 @@ impl NowPlaying {
                 .spawn(async move { client.user_data(&user_id, &id) })
                 .await;
             this.update_in(cx, |this, window, cx| {
-                this.starting = None;
+                if this.start_generation != generation {
+                    return;
+                }
                 let mut item = item;
                 match fresh {
                     Ok(data) => {
@@ -254,6 +260,7 @@ impl NowPlaying {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.next_start();
         let item = self.catalog(cx).item(key).cloned();
         if let Some(item) = item {
             self.play_at(item, start_at, window, cx)
@@ -402,6 +409,9 @@ impl NowPlaying {
     /// Opens the video and its player. False if it couldn't be opened
     /// (the header says why).
     fn open(&mut self, opening: Opening, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.active.is_some() {
+            self.finish(cx);
+        }
         let Opening {
             url,
             http_header,
@@ -554,6 +564,7 @@ impl NowPlaying {
     /// Ends the open video: saves the volume, records progress, tells the
     /// server, and has the library read again so watched state shows up.
     fn finish(&mut self, cx: &mut Context<Self>) {
+        self.next_start();
         // Paused (perhaps for long, perhaps while watching on the TV): the
         // paused position mustn't overwrite what happened elsewhere.
         let paused = self.finish_paused(cx);
@@ -597,6 +608,7 @@ impl NowPlaying {
     /// The window's close button: ends the video. False if the window must
     /// stay until the server has been told; the library closes it then.
     pub(super) fn close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        self.next_start();
         if self.library.read(cx).is_closing() {
             // Asked again while waiting: don't keep the user waiting.
             return true;
