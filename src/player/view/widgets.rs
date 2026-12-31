@@ -6,7 +6,7 @@ use gpui::{
     SharedString, Stateful, Window, div, prelude::*, px, rgb, rgba, svg,
 };
 
-use super::{BAR_HEIGHT, BORDER, PANEL_WIDTH, SURFACE, TEXT};
+use super::{BAR_HEIGHT, BORDER, SURFACE, TEXT};
 use crate::player::Player;
 use crate::ui::icons::Icon;
 
@@ -87,9 +87,8 @@ impl Player {
             .id(id)
             .absolute()
             .bottom(px(BAR_HEIGHT + 10.0))
+            .left_0()
             .right_0()
-            .w(px(PANEL_WIDTH))
-            .max_w_full()
             .p_3()
             .rounded_2xl()
             .bg(rgba(SURFACE))

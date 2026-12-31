@@ -30,7 +30,6 @@ const BORDER: u32 = 0xffffff1a;
 const BAR_HEIGHT: f32 = 52.0;
 const BAR_BOTTOM: f32 = 24.0;
 const BAR_MAX_WIDTH: f32 = 860.0;
-const PANEL_WIDTH: f32 = 720.0;
 /// Height kept clear of subtitles while the bar shows.
 pub const BAR_CLEARANCE: f32 = BAR_BOTTOM + BAR_HEIGHT + 16.0;
 /// Hit area of the sliders; the visible track is thinner.
