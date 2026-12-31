@@ -207,9 +207,12 @@ pub struct Recent {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Page<T> {
     #[serde(default = "Vec::new")]
     pub records: Vec<T>,
+    #[serde(default)]
+    pub total_records: Option<usize>,
 }
 
 #[derive(Deserialize)]

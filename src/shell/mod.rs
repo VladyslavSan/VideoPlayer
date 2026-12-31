@@ -3,8 +3,10 @@
 //! video in place of it all. The pages and the player are views of their
 //! own; the shell arranges them and does what they ask through events.
 
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{
@@ -15,7 +17,7 @@ use gpui::{
 use crate::arr::connections::{Apps, Id};
 use crate::arr::downloads::Downloads;
 use crate::arr::{Kind, Target};
-use crate::library::{Library, Paths, Profile};
+use crate::library::{Catalog, Library, Paths, Profile};
 use crate::ui::text_input::TextInput;
 
 mod arr;
@@ -95,6 +97,8 @@ fn pick_folders(library: Entity<Library>, cx: &mut App) {
     .detach();
 }
 
+type SourcesCache = Option<(Arc<Catalog>, Rc<Vec<browse::SourceEntry>>)>;
+
 /// The root view: it arranges the pages and the player, and holds handles
 /// to them and to the models they draw from, not their state.
 pub struct Shell {
@@ -110,6 +114,8 @@ pub struct Shell {
     cards: Rc<Cards>,
     /// Everything there is to watch, and its syncing with the servers.
     library: Entity<Library>,
+    /// Cached sidebar sources for the last `Catalog` snapshot.
+    sources_cache: RefCell<SourcesCache>,
     /// The servers' Sonarr and Radarr connections, as of their last change.
     apps: Rc<Apps>,
     /// What Sonarr says about shows, and what was asked of it for them.
@@ -181,6 +187,7 @@ impl Shell {
         let shell = Self {
             apps: models.connections.read(cx).apps(),
             library: models.library,
+            sources_cache: RefCell::new(None),
             shows: models.shows,
             movies: models.movies,
             replacements: models.replacements,
@@ -555,17 +562,30 @@ impl Shell {
         }
     }
 
+    /// Returns cached sidebar sources matching the current library catalog.
+    fn cached_sources(&self, cx: &App) -> Rc<Vec<browse::SourceEntry>> {
+        let catalog = self.library.read(cx).catalog();
+        let mut cache = self.sources_cache.borrow_mut();
+        if let Some((cached, sources)) = cache.as_ref()
+            && Arc::ptr_eq(cached, &catalog)
+        {
+            return sources.clone();
+        }
+        let sources = Rc::new(browse::sources(&catalog));
+        *cache = Some((catalog, sources.clone()));
+        sources
+    }
+
     /// Whether the screen showing no longer exists: a library tab whose
     /// library went, or a page of a Sonarr or Radarr no longer set up.
     fn screen_is_gone(&self, cx: &App) -> bool {
-        let catalog = self.library.read(cx).catalog();
+        let sources = self.cached_sources(cx);
         match self.navigation.screen() {
-            Screen::Movies(_) | Screen::Shows(_) => {
-                !browse::library_screens(&catalog).contains(self.navigation.screen())
-            }
-            Screen::Source(origin) => !browse::sources(&catalog)
+            Screen::Movies(_) | Screen::Shows(_) => !sources
                 .iter()
-                .any(|source| source.origin == *origin),
+                .flat_map(|s| s.libraries.iter().map(|(_, screen)| screen))
+                .any(|screen| screen == self.navigation.screen()),
+            Screen::Source(origin) => !sources.iter().any(|source| source.origin == *origin),
             Screen::Downloads | Screen::Waiting => self.apps.connected_ids().is_empty(),
             Screen::Arr(server, kind)
             | Screen::Tracked(server, kind, _)

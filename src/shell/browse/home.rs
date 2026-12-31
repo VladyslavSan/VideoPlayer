@@ -3,6 +3,8 @@
 //! to fill it.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, FontWeight, ScrollHandle, SharedString, div,
@@ -10,7 +12,7 @@ use gpui::{
 };
 
 use super::item_cards::Titled;
-use super::shelves::{self, Grid, Origin, Sort, SourceEntry};
+use super::shelves::{self, Grid, Origin, Sort};
 use super::{Event, Pages};
 use crate::library::{self, Item};
 use crate::shell::navigation::{Navigation, Screen};
@@ -22,7 +24,7 @@ const ROW_LIMIT: usize = 20;
 const CONTINUE_LIMIT: usize = 12;
 
 /// Which sources a page of rows covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::shell) enum Scope {
     /// Home: every source together.
     Everything,
@@ -115,21 +117,49 @@ impl Pages {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let prefix = scope.prefix();
-        let mut continuing: Vec<(Option<i64>, &Item)> = self
-            .items()
-            .filter(|i| scope.holds(i))
-            .filter(|i| i.progress().is_some())
-            .map(|i| (i.last_played, i))
-            .collect();
-        continuing.extend(library::next_up(self.items().filter(|i| scope.holds(i))));
-        continuing.sort_by_key(|(played, _)| Reverse(*played));
+        let continuing = self.with_cache(|cache| {
+            if let Some(hit) = cache.home_continue.get(&scope) {
+                return hit.clone();
+            }
+            let by_ptr: HashMap<*const Item, usize> = self
+                .catalog
+                .items()
+                .enumerate()
+                .map(|(i, item)| (item as *const Item, i))
+                .collect();
+            let mut list: Vec<(Option<i64>, &Item)> = self
+                .catalog
+                .items()
+                .filter(|i| scope.holds(i))
+                .filter(|i| i.progress().is_some())
+                .map(|i| (i.last_played, i))
+                .collect();
+            list.extend(library::next_up(
+                self.catalog.items().filter(|i| scope.holds(i)),
+            ));
+            list.sort_by_key(|(played, _)| Reverse(*played));
+            let ordered: Arc<Vec<usize>> = Arc::new(
+                list.into_iter()
+                    .take(CONTINUE_LIMIT)
+                    .map(|(_, item)| by_ptr[&(item as *const Item)])
+                    .collect(),
+            );
+            cache.home_continue.insert(scope, ordered.clone());
+            ordered
+        });
         if continuing.is_empty() {
             return None;
         }
         let cards = continuing
-            .into_iter()
-            .take(CONTINUE_LIMIT)
-            .map(|(_, i)| self.item_card(&format!("{prefix}-continue"), i, Titled::WithShow, cx))
+            .iter()
+            .map(|&idx| {
+                self.item_card(
+                    &format!("{prefix}-continue"),
+                    self.item_at(idx),
+                    Titled::WithShow,
+                    cx,
+                )
+            })
             .collect();
         let id: SharedString = format!("{prefix}-continue-row").into();
         let row = Row {
@@ -150,8 +180,9 @@ impl Pages {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let prefix = scope.prefix();
-        let sources: Vec<SourceEntry> = shelves::sources(&self.catalog)
-            .into_iter()
+        let all_sources = self.cached_sources();
+        let sources: Vec<_> = all_sources
+            .iter()
             .filter(|s| match scope {
                 Scope::Everything => true,
                 Scope::Source(origin) => s.origin == origin,
@@ -197,20 +228,18 @@ impl Pages {
     /// The newest of a library, as cards whose ids start with `prefix`.
     fn latest_cards(&self, grid: &Grid, prefix: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if grid.shows {
-            let mut shows = shelves::show_summaries(self.items().filter(|i| grid.contains(i)));
-            shelves::sort_shows(&mut shows, Sort::RecentlyAdded);
+            let shows = self.cached_shows(grid, Sort::RecentlyAdded);
             shows
                 .iter()
                 .take(ROW_LIMIT)
                 .map(|s| self.show_card(prefix, s, cx))
                 .collect()
         } else {
-            let mut movies: Vec<&Item> = self.items().filter(|i| grid.contains(i)).collect();
-            shelves::sort_movies(&mut movies, Sort::RecentlyAdded);
+            let movies = self.cached_movies(grid, Sort::RecentlyAdded);
             movies
-                .into_iter()
+                .iter()
                 .take(ROW_LIMIT)
-                .map(|i| self.item_card(prefix, i, Titled::WithShow, cx))
+                .map(|&idx| self.item_card(prefix, self.item_at(idx), Titled::WithShow, cx))
                 .collect()
         }
     }

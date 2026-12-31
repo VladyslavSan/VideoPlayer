@@ -15,7 +15,7 @@ use crate::ui::menu;
 use crate::video::{SoundProfile, Track, TrackKind};
 
 /// The tallest a column of tracks gets before it scrolls.
-const COLUMN_MAX_HEIGHT: f32 = 280.0;
+const COLUMN_MAX_HEIGHT: f32 = 240.0;
 /// What lies under the mouse on a row.
 const ROW_HOVER: u32 = 0xffffff14;
 /// The delay slider's knob.
@@ -43,7 +43,16 @@ impl ChoiceRow {
 }
 
 impl Player {
-    fn panel_column(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
+    fn panel_column(title: &'static str, rows: Vec<AnyElement>, scrollable: bool) -> AnyElement {
+        let body = div()
+            .id(title)
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .when(scrollable, |d| {
+                d.max_h(px(COLUMN_MAX_HEIGHT)).overflow_y_scroll()
+            })
+            .children(rows);
         div()
             .flex_1()
             .min_w_0()
@@ -59,16 +68,7 @@ impl Player {
                     .text_color(rgb(MUTED))
                     .child(title),
             )
-            .child(
-                div()
-                    .id(title)
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .max_h(px(COLUMN_MAX_HEIGHT))
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
+            .child(body)
             .into_any_element()
     }
 
@@ -136,28 +136,37 @@ impl Player {
         step: impl Fn(&mut Self, i32, &mut Context<Self>) + Clone + 'static,
     ) -> AnyElement {
         let down = step.clone();
-        let small = |button: Stateful<Div>| button.size(px(30.0));
+        let small = |button: Stateful<Div>| button.size(px(28.0));
         div()
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .px_2()
-            .py_1()
-            .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+            .py_0p5()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(label),
+            )
             .child(
                 div()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap_1()
                     .child(small(self.icon_button(
                         (id, 0usize),
                         Icon::Minus,
-                        16.0,
+                        15.0,
                         cx,
                         move |this, _, cx| down(this, -1, cx),
                     )))
                     .child(
-                        div().flex_1().flex().justify_center().text_sm().child(
+                        div().w(px(42.0)).flex().justify_center().text_sm().child(
                             self.fades
                                 .swaps
                                 .draw(format!("{id}-value"), value, |value| div().child(value)),
@@ -166,7 +175,7 @@ impl Player {
                     .child(small(self.icon_button(
                         (id, 1usize),
                         Icon::Plus,
-                        16.0,
+                        15.0,
                         cx,
                         move |this, _, cx| step(this, 1, cx),
                     ))),
@@ -193,13 +202,13 @@ impl Player {
                 .h(px(height))
                 .bg(if tick.zero { rgb(ACCENT) } else { rgb(MUTED) })
         });
-        let small = |button: Stateful<Div>| button.size(px(30.0));
+        let small = |button: Stateful<Div>| button.size(px(28.0));
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_0p5()
             .px_2()
-            .py_1()
+            .py_0p5()
             .child(
                 div()
                     .flex()
@@ -221,7 +230,7 @@ impl Player {
                     .child(small(self.icon_button(
                         ("sub-delay", 0usize),
                         Icon::Minus,
-                        16.0,
+                        15.0,
                         cx,
                         |this, _, cx| this.step_subtitle_delay(-0.1, cx),
                     )))
@@ -281,7 +290,7 @@ impl Player {
                     .child(small(self.icon_button(
                         ("sub-delay", 1usize),
                         Icon::Plus,
-                        16.0,
+                        15.0,
                         cx,
                         |this, _, cx| this.step_subtitle_delay(0.1, cx),
                     ))),
@@ -389,15 +398,23 @@ impl Player {
     }
 
     /// An option in the tracks panel that's picked from a menu: its name
-    /// over the button.
+    /// beside the button.
     fn menu_option(title: &'static str, picker: Div) -> AnyElement {
         div()
             .flex()
-            .flex_col()
-            .gap_1()
+            .items_center()
+            .justify_between()
+            .gap_2()
             .px_2()
-            .py_1()
-            .child(div().text_xs().text_color(rgb(MUTED)).child(title))
+            .py_0p5()
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(title),
+            )
             .child(picker)
             .into_any_element()
     }
@@ -406,9 +423,17 @@ impl Player {
         Self::panel_frame("tracks-panel")
             .flex()
             .gap_3()
-            .child(Self::panel_column("Audio", self.audio_rows(cx)))
-            .child(Self::panel_column("Subtitles", self.subtitle_rows(cx)))
-            .child(Self::panel_column("Options", self.option_rows(window, cx)))
+            .child(Self::panel_column("Audio", self.audio_rows(cx), true))
+            .child(Self::panel_column(
+                "Subtitles",
+                self.subtitle_rows(cx),
+                true,
+            ))
+            .child(Self::panel_column(
+                "Options",
+                self.option_rows(window, cx),
+                false,
+            ))
     }
 
     fn audio_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

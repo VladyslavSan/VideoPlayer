@@ -78,20 +78,32 @@ impl Library {
         self.scanning.thumbnails_running = true;
         self.scanning.thumbnails_left = pending.len();
         let folder = self.profile.paths.thumbs.clone();
+        let db_path = self.profile.paths.db.clone();
         cx.spawn(async move |this, cx| {
             for (id, video) in pending {
                 let picture = folder.join(format!("{id}.jpg"));
                 let target = picture.clone();
+                let db_path = db_path.clone();
                 let made = cx
                     .background_executor()
-                    .spawn(async move { make_thumbnail(&video, &target) })
+                    .spawn(async move {
+                        let made = make_thumbnail(&video, &target)
+                            .map(|()| target)
+                            .map_err(|e| eprintln!("[thumbs] item {id}: {e}"))
+                            .ok();
+                        match Db::open(&db_path) {
+                            Ok(db) => {
+                                if let Err(e) = db.set_thumb(id, made.as_deref()) {
+                                    eprintln!("[thumbs] saving item {id}: {e}");
+                                }
+                            }
+                            Err(e) => eprintln!("[thumbs] opening db for item {id}: {e}"),
+                        }
+                        made
+                    })
                     .await;
-                let made = made
-                    .map(|()| picture)
-                    .map_err(|e| eprintln!("[thumbs] item {id}: {e}"));
-                let alive = this.update(cx, |this, cx| {
-                    this.thumbnail_made(id, made.ok().as_deref(), cx)
-                });
+                let alive =
+                    this.update(cx, |this, cx| this.thumbnail_made(id, made.as_deref(), cx));
                 if alive.is_err() {
                     return;
                 }
@@ -107,13 +119,18 @@ impl Library {
         .detach();
     }
 
-    /// Records an item's thumbnail, or (None) that it couldn't be made.
+    /// Records an item's thumbnail in memory, or (None) that it couldn't be made.
     fn thumbnail_made(&mut self, id: i64, picture: Option<&Path>, cx: &mut Context<Self>) {
-        if let Err(e) = self.profile.db.set_thumb(id, picture) {
-            eprintln!("[thumbs] saving item {id}: {e}");
-        }
         self.scanning.thumbnails_left = self.scanning.thumbnails_left.saturating_sub(1);
-        self.reload(cx);
+        if let Some(index) = self.catalog.local().iter().position(
+            |item| matches!(&item.source, super::Source::Local { id: local, .. } if *local == id),
+        ) {
+            if let Some(picture) = picture {
+                self.catalog_mut(cx).local[index].thumb = Some(picture.to_path_buf());
+            }
+        } else {
+            self.reload(cx);
+        }
         cx.notify();
     }
 }

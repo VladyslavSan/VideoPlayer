@@ -3,6 +3,8 @@
 //! what they show. The shell asks it for a page's elements, and changes
 //! screen or plays a video when it says so (`Event`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -32,9 +34,31 @@ mod show_page;
 pub(super) use grid::{SIDEBAR_WIDTH, SORT_BAR_HEIGHT, columns};
 pub(super) use home::Scope;
 pub(super) use search::nothing_matches;
-pub(super) use shelves::{Grid, Origin, Shelf, SourceEntry, library_screens, sources};
+pub(super) use shelves::{Grid, Origin, Shelf, SourceEntry, sources};
 
-use shelves::Sort;
+use shelves::{ShowSummary, Sort};
+
+/// Cached sorted/grouped views of the current `Catalog` snapshot. Invalidated
+/// automatically whenever `Arc::ptr_eq(&self.catalog, catalog)` becomes false.
+struct BrowseCache {
+    catalog: Arc<Catalog>,
+    movies: HashMap<(Grid, Sort), Arc<Vec<usize>>>,
+    shows: HashMap<(Grid, Sort), Arc<Vec<ShowSummary>>>,
+    home_continue: HashMap<Scope, Arc<Vec<usize>>>,
+    sources: Option<Rc<Vec<SourceEntry>>>,
+}
+
+impl BrowseCache {
+    fn new(catalog: Arc<Catalog>) -> Self {
+        Self {
+            catalog,
+            movies: HashMap::new(),
+            shows: HashMap::new(),
+            home_continue: HashMap::new(),
+            sources: None,
+        }
+    }
+}
 
 /// What the pages ask of the shell.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,6 +102,8 @@ pub(super) struct Pages {
     library: Entity<Library>,
     /// What the library holds, as of its last change: what's drawn.
     catalog: Arc<Catalog>,
+    /// Derived lists for `catalog`, kept across frames.
+    cache: RefCell<BrowseCache>,
     /// What Sonarr says about shows, and what was asked of it for them.
     shows: Entity<sonarr::Shows>,
     /// Where movies are in Radarr.
@@ -108,6 +134,7 @@ impl Pages {
             motion,
             cards,
         } = shared;
+        let catalog = library.read(cx).catalog();
         cx.observe(&library, |this, library, cx| {
             this.catalog = library.read(cx).catalog();
             cx.notify();
@@ -120,7 +147,8 @@ impl Pages {
         cx.observe(&replacements, |_, _, cx| cx.notify()).detach();
         Self {
             profile,
-            catalog: library.read(cx).catalog(),
+            cache: RefCell::new(BrowseCache::new(catalog.clone())),
+            catalog,
             library,
             shows,
             movies,
@@ -139,6 +167,84 @@ impl Pages {
 
     fn items(&self) -> impl Iterator<Item = &Item> {
         self.catalog.items()
+    }
+
+    /// Returns the item at a flat index across `catalog.local()` then
+    /// `catalog.remote()`.
+    fn item_at(&self, index: usize) -> &Item {
+        let local = self.catalog.local();
+        if index < local.len() {
+            &local[index]
+        } else {
+            &self.catalog.remote()[index - local.len()]
+        }
+    }
+
+    /// Runs `f` with a `BrowseCache` matching `self.catalog`, clearing it
+    /// first if the catalog snapshot changed.
+    fn with_cache<R>(&self, f: impl FnOnce(&mut BrowseCache) -> R) -> R {
+        let mut cache = self.cache.borrow_mut();
+        if !Arc::ptr_eq(&cache.catalog, &self.catalog) {
+            *cache = BrowseCache::new(self.catalog.clone());
+        }
+        f(&mut cache)
+    }
+
+    fn cached_movies(&self, grid: &Grid, sort: Sort) -> Arc<Vec<usize>> {
+        self.with_cache(|cache| {
+            let key = (grid.clone(), sort);
+            if let Some(hit) = cache.movies.get(&key) {
+                return hit.clone();
+            }
+            let mut movies: Vec<(usize, &Item)> = self
+                .catalog
+                .items()
+                .enumerate()
+                .filter(|(_, item)| grid.contains(item))
+                .collect();
+            let mut refs: Vec<&Item> = movies.iter().map(|(_, item)| *item).collect();
+            // Sort indices using the same order as `shelves::sort_movies`.
+            let mut by_key: HashMap<*const Item, usize> = movies
+                .iter()
+                .map(|(i, item)| (*item as *const Item, *i))
+                .collect();
+            shelves::sort_movies(&mut refs, sort);
+            let ordered: Arc<Vec<usize>> = Arc::new(
+                refs.into_iter()
+                    .map(|item| by_key[&(item as *const Item)])
+                    .collect(),
+            );
+            movies.clear();
+            by_key.clear();
+            cache.movies.insert(key, ordered.clone());
+            ordered
+        })
+    }
+
+    fn cached_shows(&self, grid: &Grid, sort: Sort) -> Arc<Vec<ShowSummary>> {
+        self.with_cache(|cache| {
+            let key = (grid.clone(), sort);
+            if let Some(hit) = cache.shows.get(&key) {
+                return hit.clone();
+            }
+            let mut shows =
+                shelves::show_summaries(self.catalog.items().filter(|i| grid.contains(i)));
+            shelves::sort_shows(&mut shows, sort);
+            let ordered = Arc::new(shows);
+            cache.shows.insert(key, ordered.clone());
+            ordered
+        })
+    }
+
+    fn cached_sources(&self) -> Rc<Vec<SourceEntry>> {
+        self.with_cache(|cache| {
+            if let Some(hit) = &cache.sources {
+                return hit.clone();
+            }
+            let built = Rc::new(shelves::sources(&self.catalog));
+            cache.sources = Some(built.clone());
+            built
+        })
     }
 
     fn client(&self, server: i64) -> Option<Client> {

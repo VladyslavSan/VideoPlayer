@@ -125,7 +125,7 @@ impl Query {
             &feature.title
         };
         let same_year = match (self.episode, self.year, feature.year) {
-            (None, Some(year), Some(theirs)) => (i64::from(year) - theirs).abs() <= 1,
+            (None, Some(year), Some(theirs)) => i64::from(year).abs_diff(theirs) <= 1,
             _ => true,
         };
         named
@@ -811,5 +811,23 @@ mod tests {
             file_for(folder, &found, "Movie.txt"),
             folder.join("opensubtitles-7.srt")
         );
+    }
+
+    #[test]
+    fn named_by_handles_extreme_year_without_overflow() {
+        let q = Query {
+            title: "Heat".into(),
+            year: Some(1995),
+            episode: None,
+            ..query()
+        };
+        let feature = Feature {
+            title: Some("Heat".into()),
+            parent_title: None,
+            year: Some(i64::MIN),
+            season_number: None,
+            episode_number: None,
+        };
+        assert!(!q.named_by(&feature));
     }
 }

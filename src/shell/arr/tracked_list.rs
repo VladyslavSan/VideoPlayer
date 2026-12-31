@@ -28,6 +28,8 @@ use crate::shell::{ERROR, MUTED, widgets};
 const STALE: Duration = Duration::from_secs(120);
 /// Pictures fetched at once.
 const FETCHING: usize = 4;
+/// Maximum number of picture status entries retained in memory.
+const MAX_ARR_PICTURES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum Tab {
@@ -55,6 +57,7 @@ enum View {
 #[derive(Default)]
 struct List {
     items: Option<Arc<Vec<Tracked>>>,
+    missing: Option<Arc<Vec<Tracked>>>,
     loading: bool,
     error: Option<SharedString>,
     fetched: Option<Instant>,
@@ -66,6 +69,19 @@ impl List {
     fn needs_asking(&self, since: Option<Duration>, again: bool) -> bool {
         let fresh = since.is_some_and(|since| since < STALE);
         !(self.loading || (fresh && !again))
+    }
+
+    fn set_items(&mut self, items: Vec<Tracked>) {
+        let missing = items.iter().filter(|t| t.missing()).cloned().collect();
+        self.items = Some(Arc::new(items));
+        self.missing = Some(Arc::new(missing));
+    }
+
+    fn shown(&self, filter: Filter) -> Option<Arc<Vec<Tracked>>> {
+        match filter {
+            Filter::Everything => self.items.clone(),
+            Filter::Missing => self.missing.clone(),
+        }
     }
 }
 
@@ -106,13 +122,13 @@ impl Lists {
     pub(super) fn list(&self, app: Id) -> Option<Arc<Vec<Tracked>>> {
         self.lists.get(&app)?.items.clone()
     }
-}
 
-/// The items as shown: everything, or just what's missing.
-fn shown(items: &[Tracked], filter: Filter) -> Vec<Tracked> {
-    match filter {
-        Filter::Missing => items.iter().filter(|t| t.missing()).cloned().collect(),
-        Filter::Everything => items.to_vec(),
+    fn record_picture(&mut self, path: PathBuf, state: Picture) {
+        if !self.pictures.contains_key(&path) && self.pictures.len() >= MAX_ARR_PICTURES {
+            self.pictures
+                .retain(|_, existing| matches!(existing, Picture::Loading));
+        }
+        self.pictures.insert(path, state);
     }
 }
 
@@ -170,7 +186,7 @@ impl Pages {
                 list.fetched = Some(Instant::now());
                 match result {
                     Ok(items) => {
-                        list.items = Some(Arc::new(items));
+                        list.set_items(items);
                         list.error = None;
                     }
                     Err(e) => {
@@ -213,10 +229,10 @@ impl Pages {
             None => {}
         }
         if path.exists() {
-            self.lists.pictures.insert(path.clone(), Picture::Ready);
+            self.lists.record_picture(path.clone(), Picture::Ready);
             return Some(path);
         }
-        self.lists.pictures.insert(path.clone(), Picture::Loading);
+        self.lists.record_picture(path.clone(), Picture::Loading);
         let id = item.id;
         self.lists.queue.push_front(Wanted { app, id, art, path });
         self.fetch_pictures(cx);
@@ -247,7 +263,7 @@ impl Pages {
                             Picture::Failed
                         }
                     };
-                    this.lists.pictures.insert(path, picture);
+                    this.lists.record_picture(path, picture);
                     this.fetch_pictures(cx);
                     cx.notify();
                 })
@@ -258,11 +274,12 @@ impl Pages {
     }
 
     /// The list as shown: everything, or just what's missing.
-    fn shown(&self, app: Id) -> Vec<Tracked> {
-        let Some(items) = self.lists.list(app) else {
-            return Vec::new();
-        };
-        shown(&items, self.lists.filter)
+    fn shown(&self, app: Id) -> Arc<Vec<Tracked>> {
+        self.lists
+            .lists
+            .get(&app)
+            .and_then(|list| list.shown(self.lists.filter))
+            .unwrap_or_default()
     }
 
     fn card(&mut self, app: Id, item: &Tracked, cx: &mut Context<Self>) -> AnyElement {
@@ -374,7 +391,7 @@ impl Pages {
         };
         let missing_only = self.lists.filter == Filter::Missing;
         let count = if missing_only {
-            items.iter().filter(|t| t.missing()).count()
+            list.and_then(|l| l.missing.as_ref()).map_or(0, |m| m.len())
         } else {
             items.len()
         };
@@ -437,11 +454,9 @@ impl Pages {
     /// field for adding to it.
     fn bar(&self, app: Id, cx: &mut Context<Self>) -> AnyElement {
         let Id { server, kind } = app;
-        let items = self.lists.list(app);
-        let total = items.as_ref().map(|i| i.len());
-        let missing = items
-            .as_ref()
-            .map(|i| i.iter().filter(|t| t.missing()).count());
+        let list = self.lists.lists.get(&app);
+        let total = list.and_then(|l| l.items.as_ref()).map(|i| i.len());
+        let missing = list.and_then(|l| l.missing.as_ref()).map(|i| i.len());
         let adding = !self.name_field(kind).read(cx).text().trim().is_empty();
         let showing = match (adding, self.lists.tab) {
             (true, _) => None,
@@ -620,10 +635,13 @@ mod tests {
 
     #[test]
     fn the_library_tab_shows_everything_or_only_what_is_missing() {
-        let items = [movie(1, true), movie(2, false), movie(3, false)];
-        assert_eq!(ids(&shown(&items, Filter::Everything)), [1, 2, 3]);
-        assert_eq!(ids(&shown(&items, Filter::Missing)), [2, 3]);
-        assert!(shown(&[], Filter::Missing).is_empty());
+        let mut list = List::default();
+        list.set_items(vec![movie(1, true), movie(2, false), movie(3, false)]);
+        assert_eq!(ids(&list.shown(Filter::Everything).unwrap()), [1, 2, 3]);
+        assert_eq!(ids(&list.shown(Filter::Missing).unwrap()), [2, 3]);
+        let mut empty = List::default();
+        empty.set_items(Vec::new());
+        assert!(empty.shown(Filter::Missing).unwrap().is_empty());
     }
 
     #[test]

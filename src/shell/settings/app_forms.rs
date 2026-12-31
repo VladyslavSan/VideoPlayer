@@ -145,7 +145,7 @@ impl Settings {
     }
 
     /// Closes the form, putting back the saved address.
-    fn close_app_form(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_app_form(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self.apps.connection(id).and_then(|c| c.saved.clone());
         let Some(form) = self.app_forms.get_mut(&id) else {
             return;

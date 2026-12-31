@@ -169,8 +169,11 @@ impl Shows {
             checked: None,
         };
         let state = self.state_mut();
-        state.unwatched.remove(&watch.key());
-        state.watches.push(watch.clone());
+        let key = watch.key();
+        if !insert_unique_watch(&mut state.watches, watch.clone()) {
+            return;
+        }
+        state.unwatched.remove(&key);
         self.save_watches();
         self.load_indexers(server, cx);
         self.check_watch(watch, cx);
@@ -292,6 +295,15 @@ impl Shows {
     }
 }
 
+fn insert_unique_watch(watches: &mut Vec<SeasonWatch>, watch: SeasonWatch) -> bool {
+    let key = watch.key();
+    if watches.iter().any(|w| w.key() == key) {
+        return false;
+    }
+    watches.push(watch);
+    true
+}
+
 /// What Sonarr says of a watched season now: whether it's over and, once
 /// it is, the indexers with a pack.
 fn look(client: &Client, watch: &SeasonWatch) -> anyhow::Result<News> {
@@ -319,4 +331,32 @@ fn look(client: &Client, watch: &SeasonWatch) -> anyhow::Result<News> {
         finished,
         packs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_watch(show: &str, season: u32) -> SeasonWatch {
+        SeasonWatch {
+            show: show.into(),
+            title: show.into(),
+            server: 1,
+            series: 10,
+            season,
+            preferred: std::collections::BTreeSet::new(),
+            heard: Heard::default(),
+            told: None,
+            checked: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_season_watch_is_ignored() {
+        let mut watches = Vec::new();
+        assert!(insert_unique_watch(&mut watches, sample_watch("Dark", 1)));
+        assert!(!insert_unique_watch(&mut watches, sample_watch("Dark", 1)));
+        assert!(insert_unique_watch(&mut watches, sample_watch("Dark", 2)));
+        assert_eq!(watches.len(), 2);
+    }
 }

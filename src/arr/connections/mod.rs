@@ -147,55 +147,85 @@ impl Connections {
         Rc::make_mut(&mut self.apps).keep_servers(servers);
         self.active_checks
             .retain(|id, _| servers.iter().any(|s| s.id == id.server));
-        self.move_single_connections(servers);
+        let mut pending: Vec<(Id, Server, Option<u64>)> = Vec::new();
         for id in self.apps.unknown(servers) {
-            let Some(server) = catalog.server(id.server) else {
+            let Some(server) = catalog.server(id.server).cloned() else {
                 continue;
             };
-            let saved = self.load(id.kind, server);
-            let is_set_up = saved.is_some();
-            let connection = Connection {
-                saved,
-                status: Status::Idle,
-            };
-            Rc::make_mut(&mut self.apps).insert(id, connection);
-            if is_set_up {
-                self.check(id, None, cx);
-            }
+            Rc::make_mut(&mut self.apps).insert(
+                id,
+                Connection {
+                    saved: None,
+                    status: Status::Idle,
+                },
+            );
+            let generation = self.active_checks.get(&id).copied();
+            pending.push((id, server, generation));
         }
         cx.emit(Event::Synced);
         cx.notify();
-    }
-
-    /// With a single server, the one Sonarr and one Radarr an older build
-    /// kept for the whole app become that server's.
-    fn move_single_connections(&self, servers: &[Server]) {
-        let [server] = servers else {
+        if pending.is_empty() {
             return;
-        };
-        for kind in Kind::ALL {
-            let Ok(Some(url)) = self.profile.db.setting(kind.url_setting()) else {
-                continue;
-            };
-            if let Err(e) = self.move_single_connection(kind, &url, server) {
-                eprintln!("[{}] moving the old connection: {e:#}", kind.name());
+        }
+        let db_path = self.profile.paths.db.clone();
+        let device_id = self.profile.device_id.clone();
+        let all_servers = servers.to_vec();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let db = match library::Db::open(&db_path) {
+                        Ok(db) => db,
+                        Err(e) => {
+                            eprintln!("[arr] opening db to sync connections: {e:#}");
+                            return Vec::new();
+                        }
+                    };
+                    move_single_connections(&db, &device_id, &all_servers);
+                    pending
+                        .into_iter()
+                        .filter_map(|(id, server, generation)| {
+                            let saved = load_saved(&db, &device_id, id.kind, &server)?;
+                            Some((id, generation, saved))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            if loaded.is_empty() {
+                return;
             }
-        }
-    }
-
-    fn move_single_connection(&self, kind: Kind, url: &str, server: &Server) -> Result<()> {
-        let device_id = &self.profile.device_id;
-        let old_account = apps::single_key_account(kind, device_id);
-        if let Some(key) = secrets::load(&old_account)?
-            && !url.is_empty()
-        {
-            secrets::save(&apps::key_account(kind, device_id, server), &key)?;
-            self.profile
-                .db
-                .set_setting(&apps::url_setting(kind, server), url)?;
-        }
-        secrets::delete(&old_account)?;
-        self.profile.db.delete_setting(kind.url_setting())
+            this.update(cx, |this, cx| {
+                let mut to_check = Vec::new();
+                let catalog = this.library.read(cx).catalog();
+                for (id, expected_gen, saved) in loaded {
+                    if catalog.server(id.server).is_none() {
+                        continue;
+                    }
+                    if this.active_checks.get(&id).copied() != expected_gen {
+                        continue;
+                    }
+                    let Some(connection) = this.apps.connection(id) else {
+                        continue;
+                    };
+                    if connection.saved.is_some() {
+                        continue;
+                    }
+                    if let Some(connection) = Rc::make_mut(&mut this.apps).connection_mut(id) {
+                        connection.saved = Some(saved);
+                        to_check.push(id);
+                    }
+                }
+                if !to_check.is_empty() {
+                    for id in to_check {
+                        this.check(id, None, cx);
+                    }
+                    cx.emit(Event::Synced);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Checks an address and key (`save`, or the saved ones) and saves
@@ -270,25 +300,8 @@ impl Connections {
         }
     }
 
-    /// The address saved for a server's app, if any.
     fn saved_address(&self, kind: Kind, server: &Server) -> Option<String> {
-        self.profile
-            .db
-            .setting(&apps::url_setting(kind, server))
-            .ok()
-            .flatten()
-            .filter(|url| !url.is_empty())
-    }
-
-    /// What was saved for a server's app: both its address and its key.
-    fn load(&self, kind: Kind, server: &Server) -> Option<Saved> {
-        let url = self.saved_address(kind, server);
-        let account = apps::key_account(kind, &self.profile.device_id, server);
-        let key = secrets::load(&account).unwrap_or_else(|e| {
-            eprintln!("[{}] reading the API key: {e:#}", kind.name());
-            None
-        });
-        url.zip(key).map(|(url, key)| Saved { url, key })
+        saved_address(&self.profile.db, kind, server)
     }
 
     fn store(&self, kind: Kind, server: &Server, entry: &Saved) -> Result<()> {
@@ -306,4 +319,57 @@ impl Connections {
             .db
             .delete_setting(&apps::url_setting(kind, server))
     }
+}
+
+/// With a single server, the one Sonarr and one Radarr an older build kept
+/// for the whole app become that server's.
+fn move_single_connections(db: &library::Db, device_id: &str, servers: &[Server]) {
+    let [server] = servers else {
+        return;
+    };
+    for kind in Kind::ALL {
+        let Ok(Some(url)) = db.setting(kind.url_setting()) else {
+            continue;
+        };
+        if let Err(e) = move_single_connection(db, device_id, kind, &url, server) {
+            eprintln!("[{}] moving the old connection: {e:#}", kind.name());
+        }
+    }
+}
+
+fn move_single_connection(
+    db: &library::Db,
+    device_id: &str,
+    kind: Kind,
+    url: &str,
+    server: &Server,
+) -> Result<()> {
+    let old_account = apps::single_key_account(kind, device_id);
+    if let Some(key) = secrets::load(&old_account)?
+        && !url.is_empty()
+    {
+        secrets::save(&apps::key_account(kind, device_id, server), &key)?;
+        db.set_setting(&apps::url_setting(kind, server), url)?;
+    }
+    secrets::delete(&old_account)?;
+    db.delete_setting(kind.url_setting())
+}
+
+/// The address saved for a server's app, if any.
+fn saved_address(db: &library::Db, kind: Kind, server: &Server) -> Option<String> {
+    db.setting(&apps::url_setting(kind, server))
+        .ok()
+        .flatten()
+        .filter(|url| !url.is_empty())
+}
+
+/// What was saved for a server's app: both its address and its key.
+fn load_saved(db: &library::Db, device_id: &str, kind: Kind, server: &Server) -> Option<Saved> {
+    let url = saved_address(db, kind, server);
+    let account = apps::key_account(kind, device_id, server);
+    let key = secrets::load(&account).unwrap_or_else(|e| {
+        eprintln!("[{}] reading the API key: {e:#}", kind.name());
+        None
+    });
+    url.zip(key).map(|(url, key)| Saved { url, key })
 }

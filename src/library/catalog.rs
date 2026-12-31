@@ -99,6 +99,22 @@ impl Catalog {
             item.last_played = Some(now);
         }
     }
+
+    /// Marks a local item watched or not in memory; either way its resume
+    /// point goes. Returns whether the item was present.
+    pub(super) fn mark_local_watched(&mut self, id: i64, watched: bool, now: i64) -> bool {
+        let Some(item) = self
+            .local
+            .iter_mut()
+            .find(|item| matches!(&item.source, Source::Local { id: local, .. } if *local == id))
+        else {
+            return false;
+        };
+        item.watched = watched;
+        item.position = 0.0;
+        item.last_played = watched.then_some(now);
+        true
+    }
 }
 
 fn is_from(item: &Item, server: i64) -> bool {

@@ -127,7 +127,11 @@ impl Shell {
     }
 
     /// A source's lines: its own page, its libraries, its Sonarr and Radarr.
-    fn source_lines(&self, source: browse::SourceEntry, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn source_lines(
+        &self,
+        source: &browse::SourceEntry,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let key = source.origin.map_or("local".to_string(), |s| s.to_string());
         let mut lines = vec![div().h(px(14.0)).flex_none().into_any_element()];
         let heading = Line {
@@ -137,15 +141,15 @@ impl Shell {
             level: Level::Heading,
         };
         lines.push(self.tab_line(heading, cx));
-        for (label, screen) in source.libraries {
-            let id = match Grid::of(&screen) {
+        for (label, screen) in &source.libraries {
+            let id = match Grid::of(screen) {
                 Some(grid) => format!("side-{}", grid.id()),
                 None => format!("side-{key}-{label}"),
             };
             let line = Line {
                 id: id.into(),
-                label,
-                screen,
+                label: label.clone(),
+                screen: screen.clone(),
                 level: Level::Library,
             };
             lines.push(self.tab_line(line, cx));
@@ -178,8 +182,8 @@ impl Shell {
             };
             lines.push(self.tab_line(waiting, cx));
         }
-        let catalog = self.library.read(cx).catalog();
-        for source in browse::sources(&catalog) {
+        let sources = self.cached_sources(cx);
+        for source in sources.iter() {
             lines.extend(self.source_lines(source, cx));
         }
         let mut sidebar = div()

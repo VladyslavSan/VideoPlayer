@@ -3,6 +3,7 @@
 //! that picks the order.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, ElementId, SharedString, UniformListScrollHandle, Window, div,
@@ -11,8 +12,7 @@ use gpui::{
 
 use super::Pages;
 use super::item_cards::{self, Titled};
-use super::shelves::{self, Grid, MOVIE_SORTS, SHOW_SORTS, ShowSummary, Sort};
-use crate::library::Item;
+use super::shelves::{Grid, MOVIE_SORTS, SHOW_SORTS, ShowSummary, Sort};
 use crate::shell::MUTED;
 use crate::shell::cards;
 use crate::shell::header::{BAR_JOIN_OPACITY, FROST_EDGE, FROSTED, HEADER_HEIGHT, bar_background};
@@ -43,17 +43,13 @@ pub(in crate::shell) fn columns(window: &Window) -> usize {
 
 impl Pages {
     /// Movies in `grid`, in the chosen order.
-    fn movies(&self, grid: &Grid) -> Vec<&Item> {
-        let mut movies: Vec<&Item> = self.items().filter(|i| grid.contains(i)).collect();
-        shelves::sort_movies(&mut movies, self.sorts.movies);
-        movies
+    fn movies(&self, grid: &Grid) -> Arc<Vec<usize>> {
+        self.cached_movies(grid, self.sorts.movies)
     }
 
     /// Shows in `grid`, in the chosen order.
-    fn shows(&self, grid: &Grid) -> Vec<ShowSummary> {
-        let mut shows = shelves::show_summaries(self.items().filter(|i| grid.contains(i)));
-        shelves::sort_shows(&mut shows, self.sorts.shows);
-        shows
+    fn shows(&self, grid: &Grid) -> Arc<Vec<ShowSummary>> {
+        self.cached_shows(grid, self.sorts.shows)
     }
 
     /// The ids of a grid's cards, in the order they're laid out.
@@ -68,7 +64,7 @@ impl Pages {
             let movies = self.movies(grid);
             let ids = movies
                 .iter()
-                .map(|movie| item_cards::item_card_id(MOVIE_CARDS, movie));
+                .map(|&idx| item_cards::item_card_id(MOVIE_CARDS, self.item_at(idx)));
             ids.collect()
         }
     }
@@ -154,7 +150,7 @@ impl Pages {
             let movies = self.movies(grid);
             movies[start.min(movies.len())..end.min(movies.len())]
                 .iter()
-                .map(|m| self.item_card(MOVIE_CARDS, m, Titled::WithShow, cx))
+                .map(|&idx| self.item_card(MOVIE_CARDS, self.item_at(idx), Titled::WithShow, cx))
                 .collect()
         };
         let mut cards = cards.into_iter();
@@ -180,9 +176,9 @@ impl Pages {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = if grid.shows {
-            shelves::show_summaries(self.items().filter(|i| grid.contains(i))).len()
+            self.shows(&grid).len()
         } else {
-            self.items().filter(|i| grid.contains(i)).count()
+            self.movies(&grid).len()
         };
         if count == 0 {
             let message = if grid.shows {

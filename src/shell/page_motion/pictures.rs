@@ -18,6 +18,8 @@ use crate::motion::{self, APPEAR};
 
 /// Ready this soon after the card showed, it came with the card.
 const WITH_THE_CARD: Duration = Duration::from_millis(30);
+/// Maximum number of card picture entries kept across scrolling and pages.
+pub(super) const MAX_PICTURES: usize = 512;
 /// A tile with nothing on it yet.
 const BLANK: u32 = 0x1a1d26;
 
@@ -33,6 +35,8 @@ struct CardPicture {
     path: Option<PathBuf>,
     /// Since when it has shown `path` (or waited for it).
     since: Instant,
+    /// When it was last drawn.
+    last_seen: Instant,
     /// When it could be drawn, and whether it loaded.
     settled: Option<(Instant, bool)>,
     under: Under,
@@ -41,6 +45,30 @@ struct CardPicture {
 /// Each card's picture, by card id.
 #[derive(Default)]
 pub(super) struct Pictures(HashMap<SharedString, CardPicture>);
+
+impl Pictures {
+    /// Drops the oldest settled entries until at most `max` remain.
+    pub(super) fn trim(&mut self, max: usize, now: Instant) {
+        if self.0.len() <= max {
+            return;
+        }
+        let excess = self.0.len() - max;
+        let mut candidates: Vec<(Instant, SharedString)> = self
+            .0
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .settled
+                    .is_some_and(|(at, _)| now.saturating_duration_since(at) >= APPEAR.time())
+            })
+            .map(|(id, entry)| (entry.last_seen, id.clone()))
+            .collect();
+        candidates.sort_by_key(|(last_seen, _)| *last_seen);
+        for (_, id) in candidates.into_iter().take(excess) {
+            self.0.remove(&id);
+        }
+    }
+}
 
 /// Whether the picture at `path` is loaded (`Some(true)`) or failed. `None`
 /// while it's still loading; the view is redrawn when it's done.
@@ -73,12 +101,17 @@ impl Motion {
         let ready = thumb.as_deref().and_then(|path| loaded(path, cx));
         let now = Instant::now();
         let mut pictures = self.pictures.borrow_mut();
+        if !pictures.0.contains_key(id) && pictures.0.len() >= MAX_PICTURES {
+            pictures.trim(MAX_PICTURES.saturating_sub(1), now);
+        }
         let entry = pictures.0.entry(id.clone()).or_insert_with(|| CardPicture {
             path: thumb.clone(),
             since: now,
+            last_seen: now,
             settled: None,
             under: Under::Blank,
         });
+        entry.last_seen = now;
         if entry.path != thumb {
             // What it showed until now goes under the new one.
             entry.under = match (&entry.path, entry.settled) {
@@ -108,7 +141,11 @@ impl Motion {
         };
         let shown = if ok { picture(path.clone()) } else { letter() };
         let late = at.duration_since(entry.since) > WITH_THE_CARD;
-        if !late || !self.animates() || at.elapsed() >= APPEAR.time() {
+        let done = now.saturating_duration_since(at) >= APPEAR.time();
+        if done {
+            entry.under = Under::Blank;
+        }
+        if !late || !self.animates() || done {
             return shown;
         }
         div()
@@ -129,4 +166,45 @@ fn picture(path: PathBuf) -> AnyElement {
         .size_full()
         .object_fit(ObjectFit::Cover)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settled_entry(last_seen: Instant, settled_at: Instant) -> CardPicture {
+        CardPicture {
+            path: Some(PathBuf::from("poster.jpg")),
+            since: settled_at,
+            last_seen,
+            settled: Some((settled_at, true)),
+            under: Under::Blank,
+        }
+    }
+
+    #[test]
+    fn trim_evicts_oldest_settled_entries_and_keeps_active_ones() {
+        let base = Instant::now();
+        let now = base + APPEAR.time() + Duration::from_secs(1);
+        let mut pictures = Pictures::default();
+        pictures.0.insert("old".into(), settled_entry(base, base));
+        pictures.0.insert(
+            "newer".into(),
+            settled_entry(base + Duration::from_millis(500), base),
+        );
+        pictures.0.insert(
+            "loading".into(),
+            CardPicture {
+                path: Some(PathBuf::from("loading.jpg")),
+                since: base,
+                last_seen: base,
+                settled: None,
+                under: Under::Blank,
+            },
+        );
+        pictures.trim(2, now);
+        assert!(!pictures.0.contains_key("old"));
+        assert!(pictures.0.contains_key("newer"));
+        assert!(pictures.0.contains_key("loading"));
+    }
 }

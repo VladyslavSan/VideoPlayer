@@ -27,6 +27,9 @@ impl Motion {
         self.restart_page_fade();
         self.arrivals.borrow_mut().page_opened();
         self.heights.page_opened();
+        self.pictures
+            .borrow_mut()
+            .trim(pictures::MAX_PICTURES / 2, std::time::Instant::now());
     }
 
     /// Fades the page in again, keeping what it has shown so far.

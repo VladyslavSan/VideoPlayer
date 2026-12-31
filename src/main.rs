@@ -133,8 +133,13 @@ fn redirect_stderr(file: std::fs::File) {
     unsafe extern "C" {
         fn dup2(from: i32, to: i32) -> i32;
     }
+    let fd = file.as_raw_fd();
+    if fd == 2 {
+        std::mem::forget(file);
+        return;
+    }
     // Descriptor 2 now refers to the file; it stays open after `file` closes.
     unsafe {
-        dup2(file.as_raw_fd(), 2);
+        dup2(fd, 2);
     }
 }

@@ -219,10 +219,13 @@ impl Releases {
                 .spawn(async move { client.releases(target) })
                 .await;
             this.update(cx, |this, cx| {
-                // Closed while searching: nothing to show.
+                // Closed (or reopened) while searching: nothing to show.
                 let Some(panel) = this.state_mut().panels.get_mut(&key) else {
                     return;
                 };
+                if panel.opened != opened {
+                    return;
+                }
                 panel.list = match result {
                     Ok(releases) => ReleaseList::Ready(releases),
                     Err(e) => {
@@ -267,6 +270,7 @@ impl Releases {
         let Some(release) = releases.iter().find(|r| r.guid == guid).cloned() else {
             return;
         };
+        let opened = panel.opened;
         let source = panel.source.clone();
         panel.grabbing = Some(guid.clone());
         panel.error = None;
@@ -285,7 +289,9 @@ impl Releases {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(panel) = this.state_mut().panels.get_mut(&key) {
+                if let Some(panel) = this.state_mut().panels.get_mut(&key)
+                    && panel.opened == opened
+                {
                     panel.grabbing = None;
                     match &result {
                         Ok(_) => panel.grabbed.push(guid.clone()),

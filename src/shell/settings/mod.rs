@@ -102,6 +102,7 @@ struct KeyTargets {
 #[derive(Debug, PartialEq, Eq)]
 enum KeyAction {
     CloseQualityMenu,
+    CloseAppForm { id: connections::Id },
     CloseSignIn,
     SaveApp { id: connections::Id },
     NextAppField { id: connections::Id },
@@ -113,11 +114,13 @@ enum KeyAction {
     Nothing,
 }
 
-/// Escape closes the quality menu, then the sign-in form, then leaves
-/// Settings; Enter and Tab go to the focused app form, else the sign-in form.
+/// Escape closes the quality menu, then the focused app form, then the
+/// sign-in form, then leaves Settings; Enter and Tab go to the focused app
+/// form, else the subtitle form, else the sign-in form.
 fn key_action(key: &str, targets: &KeyTargets) -> KeyAction {
     match (key, targets.app_form) {
         ("escape", _) if targets.quality_menu_open => KeyAction::CloseQualityMenu,
+        ("escape", Some(id)) => KeyAction::CloseAppForm { id },
         ("escape", _) if targets.sign_in_open => KeyAction::CloseSignIn,
         ("enter", Some(id)) => KeyAction::SaveApp { id },
         ("tab", Some(id)) => KeyAction::NextAppField { id },
@@ -243,14 +246,19 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> KeyOutcome {
+        let on_library = self.page == Page::Library;
+        let on_playback = self.page == Page::Playback;
         let targets = KeyTargets {
-            quality_menu_open: self.quality_menu.current().is_some(),
-            sign_in_open: self.sign_in.is_open(),
-            app_form: self.focused_app_form(window, cx),
-            subtitle_form: self.subtitles.is_focused(window, cx),
+            quality_menu_open: on_library && self.quality_menu.current().is_some(),
+            sign_in_open: on_library && self.sign_in.is_open(),
+            app_form: on_library
+                .then(|| self.focused_app_form(window, cx))
+                .flatten(),
+            subtitle_form: on_playback && self.subtitles.is_focused(window, cx),
         };
         match key_action(event.keystroke.key.as_str(), &targets) {
             KeyAction::CloseQualityMenu => self.close_quality_menu(cx),
+            KeyAction::CloseAppForm { id } => self.close_app_form(id, window, cx),
             KeyAction::CloseSignIn => self.close_sign_in(window, cx),
             KeyAction::SaveApp { id } => self.save_app(id, cx),
             KeyAction::NextAppField { id } => self.focus_next_app_field(id, window, cx),
@@ -462,15 +470,21 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_the_menu_then_the_form_then_leaves() {
+    fn escape_closes_the_menu_then_app_form_then_sign_in_then_leaves() {
+        let id = sonarr();
         let mut targets = KeyTargets {
             quality_menu_open: true,
             sign_in_open: true,
-            app_form: Some(sonarr()),
+            app_form: Some(id),
             subtitle_form: false,
         };
         assert_eq!(key_action("escape", &targets), KeyAction::CloseQualityMenu);
         targets.quality_menu_open = false;
+        assert_eq!(
+            key_action("escape", &targets),
+            KeyAction::CloseAppForm { id }
+        );
+        targets.app_form = None;
         assert_eq!(key_action("escape", &targets), KeyAction::CloseSignIn);
         targets.sign_in_open = false;
         assert_eq!(key_action("escape", &targets), KeyAction::Leave);

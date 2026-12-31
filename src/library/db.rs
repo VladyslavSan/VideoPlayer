@@ -288,11 +288,22 @@ impl Db {
 
     /// `None` records a failed attempt so it isn't retried on every launch.
     /// Marks a file watched or not; either way it starts from the beginning.
+    #[cfg(test)]
     pub fn set_watched(&self, id: i64, watched: bool) -> Result<()> {
-        self.conn.execute(
-            "UPDATE items SET watched = ?2, position = 0, last_played = ?3 WHERE id = ?1",
-            params![id, watched, watched.then(now)],
-        )?;
+        self.set_watched_many(&[id], watched)
+    }
+
+    /// Marks several local files watched or not in a single transaction.
+    pub fn set_watched_many(&self, ids: &[i64], watched: bool) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let at = watched.then(now);
+        for &id in ids {
+            tx.execute(
+                "UPDATE items SET watched = ?2, position = 0, last_played = ?3 WHERE id = ?1",
+                params![id, watched, at],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

@@ -214,24 +214,61 @@ impl Library {
     /// Shows each server's last fetched library right away; the refresh
     /// that follows replaces it.
     pub(super) fn load_cached_remote(&mut self, cx: &mut Context<Self>) {
-        let mut cached = Vec::new();
-        for server in self.catalog.servers() {
-            let path = self.profile.paths.library_cache(server.id);
-            if !path.exists() {
-                continue;
-            }
-            match jellyfin::load_library_cache(&path) {
-                Ok(items) => cached.extend(
-                    items
-                        .iter()
-                        .map(|base| base.to_item(server.id, &self.profile.paths.thumbs)),
-                ),
-                Err(e) => eprintln!("[jellyfin] reading {}: {e:#}", path.display()),
-            }
+        let targets: Vec<(i64, PathBuf)> = self
+            .catalog
+            .servers()
+            .iter()
+            .map(|server| (server.id, self.profile.paths.library_cache(server.id)))
+            .collect();
+        if targets.is_empty() {
+            return;
         }
-        if !cached.is_empty() {
-            self.catalog_mut(cx).remote.extend(cached);
-        }
+        let thumbs = self.profile.paths.thumbs.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut per_server = Vec::new();
+                    for (server_id, path) in targets {
+                        if !path.exists() {
+                            continue;
+                        }
+                        match jellyfin::load_library_cache(&path) {
+                            Ok(items) => {
+                                let converted: Vec<Item> = items
+                                    .iter()
+                                    .map(|base| base.to_item(server_id, &thumbs))
+                                    .collect();
+                                if !converted.is_empty() {
+                                    per_server.push((server_id, converted));
+                                }
+                            }
+                            Err(e) => eprintln!("[jellyfin] reading {}: {e:#}", path.display()),
+                        }
+                    }
+                    per_server
+                })
+                .await;
+            if loaded.is_empty() {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                let mut changed = false;
+                for (server_id, items) in loaded {
+                    if this.catalog.server(server_id).is_some()
+                        && !this.catalog.has_items_of(server_id)
+                    {
+                        this.catalog_mut(cx).remote.extend(items);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Downloads the pictures `wanted` (item key, picture), one at a time.

@@ -73,7 +73,12 @@ fn escape(text: &str) -> String {
 
 /// Registers the app id with its name and the app's picture.
 fn register(id: &str, name: &str) -> Result<()> {
-    let icon = std::env::temp_dir().join("video-player-notice.png");
+    let icon = crate::library::Paths::resolve()
+        .map(|paths| paths.db.with_file_name("notice.png"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("video-player-notice.png"));
+    if let Some(dir) = icon.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     std::fs::write(&icon, include_bytes!("../../assets/app.png"))?;
     let key_path = HSTRING::from(format!(r"Software\Classes\AppUserModelId\{id}"));
     let mut key = HKEY::default();

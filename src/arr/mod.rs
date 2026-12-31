@@ -417,7 +417,7 @@ impl Client {
 
     /// The Sonarr show with this TVDB id, if Sonarr has it.
     pub fn series_by_tvdb(&self, tvdb: &str) -> Result<Option<Series>> {
-        let found: Vec<Series> = self.get(&format!("/series?tvdbId={}", tvdb.trim()))?;
+        let found: Vec<Series> = self.get(&format!("/series?tvdbId={}", encode(tvdb.trim())))?;
         Ok(found.into_iter().next())
     }
 
@@ -540,13 +540,28 @@ impl Client {
 
     /// Everything in the queue, one entry per download.
     pub fn downloads(&self) -> Result<Vec<Download>> {
+        const PAGE_SIZE: usize = 200;
+        const MAX_PAGES: u32 = 10;
         let include = match self.kind {
             Kind::Sonarr => "includeSeries=true&includeEpisode=true&includeUnknownSeriesItems=true",
             Kind::Radarr => "includeMovie=true&includeUnknownMovieItems=true",
         };
-        let page: activity::Page<activity::QueueRecord> =
-            self.get(&format!("/queue?page=1&pageSize=200&{include}"))?;
-        Ok(activity::downloads(page.records))
+        let mut records = Vec::new();
+        for page_num in 1..=MAX_PAGES {
+            let page: activity::Page<activity::QueueRecord> = self.get(&format!(
+                "/queue?page={page_num}&pageSize={PAGE_SIZE}&{include}"
+            ))?;
+            let count = page.records.len();
+            records.extend(page.records);
+            if count < PAGE_SIZE
+                || page
+                    .total_records
+                    .is_some_and(|total| records.len() >= total)
+            {
+                break;
+            }
+        }
+        Ok(activity::downloads(records))
     }
 
     /// What last happened to the latest downloads (`limit` of them), apart

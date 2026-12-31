@@ -115,6 +115,9 @@ pub enum Choice {
 pub fn next_choice(tracks: &[Track], kind: TrackKind) -> Option<Choice> {
     let of_kind = || tracks.iter().filter(|t| t.kind == kind);
     let mut choices: Vec<Choice> = of_kind().map(|t| Choice::Track(t.id)).collect();
+    if choices.is_empty() {
+        return None;
+    }
     if kind == TrackKind::Subtitle {
         choices.push(Choice::Off);
     }
@@ -533,7 +536,7 @@ mod tests {
         );
         tracks[2].selected = true;
         assert_eq!(next_choice(&tracks, TrackKind::Subtitle), Some(Choice::Off));
-        assert_eq!(next_choice(&[], TrackKind::Subtitle), Some(Choice::Off));
+        assert_eq!(next_choice(&[], TrackKind::Subtitle), None);
     }
 
     #[test]

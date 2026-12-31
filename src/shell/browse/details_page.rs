@@ -120,6 +120,20 @@ pub(super) fn facts(
     facts
 }
 
+/// Inserts zero-width break opportunities after path separators so long
+/// file paths wrap cleanly instead of overflowing horizontally.
+fn wrap_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    let mut wrapped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        wrapped.push(ch);
+        if matches!(ch, '/' | '\\') {
+            wrapped.push('\u{200b}');
+        }
+    }
+    wrapped
+}
+
 /// A labelled line of the page's information, if there is any to show.
 fn info_row(label: &str, values: Vec<String>) -> Option<AnyElement> {
     if values.is_empty() {
@@ -128,6 +142,7 @@ fn info_row(label: &str, values: Vec<String>) -> Option<AnyElement> {
     Some(
         div()
             .flex()
+            .min_w_0()
             .gap_6()
             .child(
                 div()
@@ -137,7 +152,17 @@ fn info_row(label: &str, values: Vec<String>) -> Option<AnyElement> {
                     .text_color(rgb(MUTED))
                     .child(label.to_string()),
             )
-            .child(div().flex().flex_col().gap_1().text_sm().children(values))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_sm()
+                    .children(values),
+            )
             .into_any_element(),
     )
 }
@@ -306,7 +331,7 @@ impl Pages {
             info.extend(info_row("Subtitles", d.subtitles.clone()));
         }
         if let Source::Local { path, .. } = &item.source {
-            info.extend(info_row("File", vec![path.display().to_string()]));
+            info.extend(info_row("File", vec![wrap_path(path)]));
         }
         if !info.is_empty() {
             page.push(self.motion.arriving(
@@ -415,5 +440,14 @@ mod tests {
         };
         let known = facts(None, Some(0.0), Some(&details));
         assert_eq!(known, ["R", "★ 8.3", "Crime, Drama, Action"]);
+    }
+
+    #[test]
+    fn wrap_path_inserts_break_points_after_separators() {
+        let wrapped = wrap_path(Path::new(r"C:\Movies\Heat (1995)/Heat.mkv"));
+        assert_eq!(
+            wrapped,
+            "C:\\\u{200b}Movies\\\u{200b}Heat (1995)/\u{200b}Heat.mkv"
+        );
     }
 }

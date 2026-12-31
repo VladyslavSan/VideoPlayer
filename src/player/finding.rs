@@ -170,6 +170,12 @@ impl Finding {
     }
 }
 
+/// Whether a subtitle file can be downloaded right now (nothing else is
+/// downloading, and it has not already been downloaded and loaded).
+fn can_download(downloading: Option<i64>, loaded: &HashSet<i64>, file_id: i64) -> bool {
+    downloading.is_none() && !loaded.contains(&file_id)
+}
+
 impl Player {
     /// "Find subtitles…": the panel of OpenSubtitles' subtitles opens in
     /// the tracks panel's place, and the search starts.
@@ -255,7 +261,11 @@ impl Player {
 
     /// Downloads `found`, then loads it and turns it on.
     pub(super) fn load_found(&mut self, found: Found, cx: &mut Context<Self>) {
-        if self.finding.downloading.is_some() {
+        if !can_download(
+            self.finding.downloading,
+            &self.finding.loaded,
+            found.file_id,
+        ) {
             return;
         }
         let Some(finder) = &self.finding.finder else {
@@ -379,5 +389,13 @@ mod tests {
             ..finder
         };
         assert_eq!(cannot_search(Some(&finder)), None);
+    }
+
+    #[test]
+    fn loaded_or_in_flight_subtitle_is_not_downloaded_again() {
+        let loaded = HashSet::from([42]);
+        assert!(can_download(None, &loaded, 7));
+        assert!(!can_download(None, &loaded, 42));
+        assert!(!can_download(Some(9), &loaded, 7));
     }
 }

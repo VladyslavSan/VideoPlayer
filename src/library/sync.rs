@@ -374,8 +374,9 @@ impl Library {
     /// way the resume point goes. Items already that way are left alone.
     pub fn mark_watched(&mut self, keys: &[String], watched: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
+        let unix_now = super::now();
         let mut remote: HashMap<i64, Marked> = HashMap::new();
-        let mut local_changed = false;
+        let mut local_ids: Vec<i64> = Vec::new();
         for key in keys {
             let Some(item) = self.catalog.item(key) else {
                 continue;
@@ -385,24 +386,45 @@ impl Library {
             }
             match &item.source {
                 Source::Local { id, .. } => {
-                    if let Err(e) = self.profile.db.set_watched(*id, watched) {
-                        self.error = Some(format!("Couldn't update {}: {e}", item.title).into());
+                    let id = *id;
+                    if self
+                        .catalog_mut(cx)
+                        .mark_local_watched(id, watched, unix_now)
+                    {
+                        local_ids.push(id);
                     }
-                    local_changed = true;
                 }
                 Source::Jellyfin { server, id } => {
                     let marked = remote.entry(*server).or_default();
                     marked.ids.push(id.clone());
                     marked.keys.push(key.clone());
-                    self.catalog_mut(cx)
-                        .mark_watched(key, watched, super::now());
+                    self.catalog_mut(cx).mark_watched(key, watched, unix_now);
                     // A library fetch already under way mustn't undo it.
                     self.play_states.fresh.stamp(key.clone(), now);
                 }
             }
         }
-        if local_changed {
-            self.reload(cx);
+        if !local_ids.is_empty() {
+            let db_path = self.profile.paths.db.clone();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let db = super::Db::open(&db_path)?;
+                        db.set_watched_many(&local_ids, watched)
+                    })
+                    .await;
+                if let Err(e) = result {
+                    this.update(cx, |this, cx| {
+                        this.error =
+                            Some(format!("Couldn't update local watched state: {e}").into());
+                        this.reload(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
         }
         for (server, marked) in remote {
             self.send_watched(server, marked, watched, cx);

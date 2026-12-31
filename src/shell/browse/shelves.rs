@@ -11,7 +11,7 @@ use gpui::SharedString;
 use crate::library::{Catalog, Item, Section, Source};
 use crate::shell::navigation::Screen;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(in crate::shell) enum Sort {
     Title,
     RecentlyAdded,
@@ -132,14 +132,14 @@ pub(in crate::shell) fn origin(item: &Item) -> Origin {
 /// One library of one source: a Jellyfin library by name, or None for
 /// items in no library (local folders, or a server whose libraries
 /// couldn't be listed).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::shell) struct Shelf {
     pub origin: Origin,
     pub library: Option<String>,
 }
 
 /// A grid: the movies, or the shows, of one shelf.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(in crate::shell) struct Grid {
     pub shows: bool,
     pub shelf: Shelf,
@@ -264,14 +264,6 @@ pub(in crate::shell) fn sources(catalog: &Catalog) -> Vec<SourceEntry> {
         sources.push(entry(None, "Local folders".into(), found.get(&None)));
     }
     sources
-}
-
-/// Every library screen in the sidebar.
-pub(in crate::shell) fn library_screens(catalog: &Catalog) -> Vec<Screen> {
-    sources(catalog)
-        .into_iter()
-        .flat_map(|s| s.libraries.into_iter().map(|(_, screen)| screen))
-        .collect()
 }
 
 /// A source's name in the sidebar.

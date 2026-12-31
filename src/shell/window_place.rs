@@ -17,6 +17,9 @@ const SMALLEST: (f32, f32) = (640.0, 400.0);
 /// How much of the window's top edge must be on a display, wide and high,
 /// for it to open there: enough to grab it by its title bar.
 const GRABBABLE: (f32, f32) = (160.0, 24.0);
+/// Height of the top strip considered the title bar (allows for Windows'
+/// maximized-window `-8px` frame overhang).
+const TITLE_BAR: f32 = 40.0;
 /// Saved this long after the last move, so a drag is written once.
 pub(super) const SETTLE: Duration = Duration::from_millis(500);
 
@@ -145,7 +148,12 @@ pub(super) fn minimized(window: &Window) -> bool {
 }
 
 fn big_enough(placement: &Placement) -> bool {
-    placement.width >= SMALLEST.0 && placement.height >= SMALLEST.1
+    placement.x.is_finite()
+        && placement.y.is_finite()
+        && placement.width.is_finite()
+        && placement.height.is_finite()
+        && placement.width >= SMALLEST.0
+        && placement.height >= SMALLEST.1
 }
 
 /// Whether enough of the window's top edge is on one of the displays to
@@ -153,7 +161,7 @@ fn big_enough(placement: &Placement) -> bool {
 fn shows(window: &Bounds<Pixels>, displays: &[Bounds<Pixels>]) -> bool {
     let top = Bounds {
         origin: window.origin,
-        size: size(window.size.width, px(GRABBABLE.1)),
+        size: size(window.size.width, px(TITLE_BAR)),
     };
     let wide = px(GRABBABLE.0).min(window.size.width);
     displays.iter().any(|display| {
@@ -196,6 +204,25 @@ mod tests {
         // A second monitor to the left counts.
         let two = [screens[0], rect(-1920.0, 0.0, 1920.0, 1080.0)];
         assert!(shows(&rect(-1800.0, 100.0, 1500.0, 900.0), &two));
+        // Maximized window on Windows starts at (-8, -8); its title bar is still grabbable.
+        assert!(shows(&rect(-8.0, -8.0, 2576.0, 1456.0), &screens));
+        // Non-finite saved coordinates or sizes are rejected.
+        let nan = Placement {
+            x: f32::NAN,
+            y: 0.0,
+            width: 1280.0,
+            height: 800.0,
+            maximized: false,
+        };
+        assert!(!big_enough(&nan));
+        let inf = Placement {
+            x: 0.0,
+            y: 0.0,
+            width: f32::INFINITY,
+            height: 800.0,
+            maximized: false,
+        };
+        assert!(!big_enough(&inf));
     }
 
     #[test]
