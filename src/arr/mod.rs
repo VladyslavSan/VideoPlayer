@@ -236,6 +236,20 @@ impl Release {
     }
 }
 
+/// Result of sending a release, including fresh search results when
+/// Sonarr/Radarr's search cache had expired and we re-searched to retry.
+#[derive(Debug)]
+pub enum GrabOutcome {
+    Sent {
+        /// The `guid` actually accepted (matches `refreshed` when present).
+        guid: String,
+        refreshed: Option<Vec<Release>>,
+    },
+    /// The release expired from Sonarr/Radarr's cache and is no longer
+    /// offered after re-searching.
+    Gone { refreshed: Vec<Release> },
+}
+
 /// Sonarr's order: by its weight, approved first when there's none.
 pub fn sort_releases(releases: &mut [Release]) {
     releases.sort_by_key(|r| (!r.approved, r.release_weight.unwrap_or(i64::MAX)));
@@ -359,13 +373,14 @@ impl Client {
         self.send("DELETE", path, None).map(drop)
     }
 
-    /// Sends the request; the answer, once it says it went through.
-    fn send(
+    /// Sends the request, returning the HTTP status and body verbatim on
+    /// non-2xx responses (already logged).
+    fn send_raw(
         &self,
         method: &str,
         path: &str,
         body: Option<&Value>,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> Result<std::result::Result<ureq::http::Response<ureq::Body>, (u16, String)>> {
         let url = format!("{}/api/v3{path}", self.base);
         let sent = match (method, body) {
             ("DELETE", _) => self
@@ -392,19 +407,39 @@ impl Client {
         };
         let mut response = sent.with_context(|| format!("couldn't reach {}", self.base))?;
         let name = self.kind.name();
-        match response.status().as_u16() {
-            200..=299 => {}
-            401 => bail!("{name} didn't accept the API key"),
-            404 => bail!("no {name} at {}; check the address", self.base),
-            code => {
-                let detail = response.body_mut().read_to_string().unwrap_or_default();
+        let code = response.status().as_u16();
+        if (200..=299).contains(&code) {
+            return Ok(Ok(response));
+        }
+        let detail = response.body_mut().read_to_string().unwrap_or_default();
+        let snippet: String = detail.trim().chars().take(200).collect();
+        if snippet.is_empty() {
+            eprintln!("[{}] {method} {path} -> HTTP {code}", name.to_lowercase());
+        } else {
+            eprintln!(
+                "[{}] {method} {path} -> HTTP {code}: {snippet}",
+                name.to_lowercase()
+            );
+        }
+        Ok(Err((code, detail)))
+    }
+
+    /// Sends the request; the answer, once it says it went through.
+    fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
+        match self.send_raw(method, path, body)? {
+            Ok(response) => Ok(response),
+            Err((code, detail)) => {
                 bail!(
-                    "{name} answered HTTP {code} {}",
-                    detail.chars().take(200).collect::<String>()
-                )
+                    "{}",
+                    api_error(self.kind.name(), &self.base, path, code, &detail)
+                );
             }
         }
-        Ok(response)
     }
 
     pub fn kind(&self) -> Kind {
@@ -493,6 +528,49 @@ impl Client {
         let body = json!({ "guid": release.guid, "indexerId": release.indexer_id });
         let _: Value = self.patient().request("POST", "/release", Some(&body))?;
         Ok(())
+    }
+
+    /// Sends a release once, distinguishing an expired search-cache 404 from
+    /// every other failure.
+    fn grab_once(&self, release: &Release) -> Result<Option<(u16, String)>> {
+        let body = json!({ "guid": release.guid, "indexerId": release.indexer_id });
+        match self.patient().send_raw("POST", "/release", Some(&body))? {
+            Ok(_) => Ok(None),
+            Err((code, detail)) if is_stale_release_404(code, &detail) => Ok(Some((code, detail))),
+            Err((code, detail)) => {
+                bail!(
+                    "{}",
+                    api_error(self.kind.name(), &self.base, "/release", code, &detail)
+                );
+            }
+        }
+    }
+
+    /// Sends a release to the download client. If Sonarr/Radarr's search
+    /// cache expired (HTTP 404), re-runs the interactive search once behind
+    /// the scenes, matches the release, and retries the grab.
+    pub fn grab_for(&self, target: Target, release: &Release) -> Result<GrabOutcome> {
+        if self.grab_once(release)?.is_none() {
+            return Ok(GrabOutcome::Sent {
+                guid: release.guid.clone(),
+                refreshed: None,
+            });
+        }
+        eprintln!(
+            "[{}] release expired from search cache; re-searching to retry {}",
+            self.kind.name().to_lowercase(),
+            release.title
+        );
+        let fresh = self.releases(target)?;
+        let Some(matched) = find_matching_release(&fresh, release) else {
+            return Ok(GrabOutcome::Gone { refreshed: fresh });
+        };
+        let guid = matched.guid.clone();
+        self.grab(matched)?;
+        Ok(GrabOutcome::Sent {
+            guid,
+            refreshed: Some(fresh),
+        })
     }
 
     /// The show's downloads in progress.
@@ -695,6 +773,112 @@ impl Client {
     }
 }
 
+/// The human-readable message inside a Sonarr/Radarr JSON error body.
+fn error_message(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let message = value["message"].as_str().or_else(|| {
+        value
+            .as_array()
+            .and_then(|errors| errors.first())
+            .and_then(|first| first["errorMessage"].as_str())
+    })?;
+    let trimmed = message.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// True when a `POST /release` HTTP 404 looks like Sonarr/Radarr's search
+/// cache expiring rather than a parse/mapping error that a re-search won't fix.
+fn is_stale_release_404(code: u16, body: &str) -> bool {
+    if code != 404 {
+        return false;
+    }
+    let msg = error_message(body).or_else(|| {
+        let value: Value = serde_json::from_str(body).ok()?;
+        let title = value["title"].as_str()?.trim();
+        (!title.is_empty()).then(|| title.to_string())
+    });
+    let Some(msg) = msg else {
+        return true;
+    };
+    let lower = msg.to_ascii_lowercase();
+    matches!(lower.as_str(), "notfound" | "not found")
+        || lower.contains("cache")
+        || lower.contains("not found")
+        || lower.contains("could not be found")
+        || lower.contains("couldn't be found")
+}
+
+/// Finds `wanted` in a fresh search result list: exact `(indexer_id, guid)`
+/// first, then a unique `(indexer_id, page())`, then a unique
+/// `(indexer_id, title, size)` when `size > 0`.
+fn find_matching_release<'a>(fresh: &'a [Release], wanted: &Release) -> Option<&'a Release> {
+    if let Some(exact) = fresh
+        .iter()
+        .find(|r| r.indexer_id == wanted.indexer_id && r.guid == wanted.guid)
+    {
+        return Some(exact);
+    }
+    if let Some(page) = wanted.page() {
+        let mut matches = fresh
+            .iter()
+            .filter(|r| r.indexer_id == wanted.indexer_id && r.page() == Some(page));
+        if let (Some(first), None) = (matches.next(), matches.next()) {
+            return Some(first);
+        }
+    }
+    if wanted.size > 0 {
+        let mut matches = fresh.iter().filter(|r| {
+            r.indexer_id == wanted.indexer_id && r.title == wanted.title && r.size == wanted.size
+        });
+        if let (Some(first), None) = (matches.next(), matches.next()) {
+            return Some(first);
+        }
+    }
+    None
+}
+
+/// Formats a non-2xx answer from Sonarr/Radarr so real API errors aren't
+/// disguised as a wrong server address.
+fn api_error(name: &str, base: &str, path: &str, code: u16, body: &str) -> String {
+    match code {
+        401 => format!("{name} didn't accept the API key"),
+        404 => {
+            if let Some(msg) = error_message(body)
+                && !msg.eq_ignore_ascii_case("NotFound")
+                && !msg.eq_ignore_ascii_case("Not Found")
+            {
+                return msg;
+            }
+            if path == "/system/status" {
+                format!("no {name} at {base}; check the address")
+            } else if path == "/release" {
+                format!(
+                    "that release is no longer in {name}'s search cache (or couldn't be matched); search again"
+                )
+            } else {
+                let snippet: String = body.trim().chars().take(200).collect();
+                if snippet.is_empty() {
+                    format!("{name} answered HTTP 404 for {path}")
+                } else {
+                    format!("{name} answered HTTP 404 for {path}: {snippet}")
+                }
+            }
+        }
+        _ => {
+            if let Some(msg) = error_message(body) {
+                format!("{name} answered HTTP {code}: {msg}")
+            } else {
+                let snippet: String = body.trim().chars().take(200).collect();
+                if snippet.is_empty() {
+                    format!("{name} answered HTTP {code}")
+                } else {
+                    format!("{name} answered HTTP {code} {snippet}")
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,5 +964,266 @@ mod tests {
             guess_url(Kind::Radarr, "http://192.168.1.10:8096/").as_deref(),
             Some("http://192.168.1.10:7878")
         );
+    }
+
+    #[test]
+    fn formats_api_errors_without_blaming_the_address() {
+        let base = "http://moto-moto-srv.local:8989";
+        assert_eq!(
+            api_error("Sonarr", base, "/system/status", 404, "<html>nope</html>"),
+            "no Sonarr at http://moto-moto-srv.local:8989; check the address"
+        );
+        assert_eq!(
+            api_error(
+                "Sonarr",
+                base,
+                "/release",
+                404,
+                r#"{"message": "Unable to parse episodes in the release"}"#,
+            ),
+            "Unable to parse episodes in the release"
+        );
+        assert_eq!(
+            api_error("Sonarr", base, "/release", 404, ""),
+            "that release is no longer in Sonarr's search cache (or couldn't be matched); search again"
+        );
+        assert_eq!(
+            api_error("Sonarr", base, "/release", 404, r#"{"message":"NotFound"}"#),
+            "that release is no longer in Sonarr's search cache (or couldn't be matched); search again"
+        );
+        assert_eq!(
+            api_error("Sonarr", base, "/series/99", 404, ""),
+            "Sonarr answered HTTP 404 for /series/99"
+        );
+        assert_eq!(
+            api_error(
+                "Sonarr",
+                base,
+                "/release",
+                400,
+                r#"[{"errorMessage": "Invalid season"}]"#,
+            ),
+            "Sonarr answered HTTP 400: Invalid season"
+        );
+        assert_eq!(
+            api_error("Sonarr", base, "/system/status", 401, ""),
+            "Sonarr didn't accept the API key"
+        );
+    }
+
+    #[test]
+    fn distinguishes_stale_cache_404_from_other_errors() {
+        assert!(is_stale_release_404(404, ""));
+        assert!(is_stale_release_404(404, r#"{"message":"NotFound"}"#));
+        assert!(is_stale_release_404(
+            404,
+            r#"{"message":"Release not found in cache"}"#
+        ));
+        assert!(is_stale_release_404(
+            404,
+            r#"{"title":"Not Found","status":404}"#
+        ));
+        assert!(!is_stale_release_404(
+            404,
+            r#"{"message":"Unable to parse episodes in the release"}"#
+        ));
+        assert!(!is_stale_release_404(500, ""));
+    }
+
+    #[test]
+    fn matches_refreshed_release_safely() {
+        let make = |guid: &str, indexer_id: i64, title: &str, size: u64, info_url: Option<&str>| {
+            serde_json::from_value::<Release>(json!({
+                "guid": guid,
+                "indexerId": indexer_id,
+                "title": title,
+                "size": size,
+                "infoUrl": info_url,
+            }))
+            .unwrap()
+        };
+        let wanted = make(
+            "old-guid",
+            2,
+            "Show.S01.1080p",
+            1000,
+            Some("https://toloka.to/t123"),
+        );
+
+        // Exact (indexer_id, guid) wins.
+        let exact = [
+            make("old-guid", 2, "Other", 1, Some("https://toloka.to/t999")),
+            make(
+                "new-guid",
+                2,
+                "Show.S01.1080p",
+                1000,
+                Some("https://toloka.to/t123"),
+            ),
+        ];
+        assert_eq!(
+            find_matching_release(&exact, &wanted).unwrap().guid,
+            "old-guid"
+        );
+
+        // Rotated guid falls back to unique infoUrl match.
+        let by_page = [make(
+            "rotated-guid",
+            2,
+            "Show.S01.1080p.Renamed",
+            2000,
+            Some("https://toloka.to/t123"),
+        )];
+        assert_eq!(
+            find_matching_release(&by_page, &wanted).unwrap().guid,
+            "rotated-guid"
+        );
+
+        // Falls back to unique (indexer_id, title, size).
+        let wanted_no_page = make("old-guid", 2, "Show.S01.1080p", 1000, None);
+        let by_title_size = [make("guid-b", 2, "Show.S01.1080p", 1000, None)];
+        assert_eq!(
+            find_matching_release(&by_title_size, &wanted_no_page)
+                .unwrap()
+                .guid,
+            "guid-b"
+        );
+
+        // Ambiguous duplicate (indexer_id, title, size) refuses to guess.
+        let ambiguous = [
+            make("guid-1", 2, "Show.S01.1080p", 1000, None),
+            make("guid-2", 2, "Show.S01.1080p", 1000, None),
+        ];
+        assert!(find_matching_release(&ambiguous, &wanted_no_page).is_none());
+    }
+
+    #[test]
+    fn grab_for_recovers_from_stale_cache_and_fails_fast_on_parse_error() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let read_request = |stream: &mut std::net::TcpStream| -> (String, String) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let line = head.lines().next().unwrap_or("").to_string();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body =
+                String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+            (line, body)
+        };
+        let reply = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        };
+
+        let make_release = |guid: &str| {
+            serde_json::from_value::<Release>(json!({
+                "guid": guid,
+                "indexerId": 5,
+                "indexer": "Toloka.to",
+                "title": "Show.S01.1080p",
+                "size": 5000,
+                "infoUrl": "https://toloka.to/t42",
+            }))
+            .unwrap()
+        };
+
+        // Case 1: stale-cache 404 triggers one re-search, matches rotated guid, retries POST.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+        let server = thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                seen_srv.lock().unwrap().push(req);
+                match i {
+                    0 => reply(&mut stream, "404 Not Found", ""),
+                    1 => reply(
+                        &mut stream,
+                        "200 OK",
+                        r#"[{"guid":"new-guid","indexerId":5,"indexer":"Toloka.to","title":"Show.S01.1080p","size":5000,"infoUrl":"https://toloka.to/t42"}]"#,
+                    ),
+                    _ => reply(&mut stream, "200 OK", "{}"),
+                }
+            }
+        });
+
+        let client = Client::new(Kind::Sonarr, &format!("http://{addr}"), "secret");
+        let target = Target::Season {
+            series: 7,
+            season: 1,
+        };
+        let outcome = client.grab_for(target, &make_release("old-guid")).unwrap();
+        server.join().unwrap();
+        match outcome {
+            GrabOutcome::Sent { guid, refreshed } => {
+                assert_eq!(guid, "new-guid");
+                assert_eq!(refreshed.unwrap().len(), 1);
+            }
+            GrabOutcome::Gone { .. } => panic!("expected Sent after refresh"),
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].0.starts_with("POST /api/v3/release "));
+        assert!(
+            seen[1]
+                .0
+                .starts_with("GET /api/v3/release?seriesId=7&seasonNumber=1 ")
+        );
+        assert!(seen[2].0.starts_with("POST /api/v3/release "));
+        assert_eq!(
+            serde_json::from_str::<Value>(&seen[2].1).unwrap(),
+            json!({ "guid": "new-guid", "indexerId": 5 })
+        );
+
+        // Case 2: non-cache 404 fails immediately without calling GET /api/v3/release.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (line, _) = read_request(&mut stream);
+            assert!(line.starts_with("POST /api/v3/release "));
+            reply(
+                &mut stream,
+                "404 Not Found",
+                r#"{"message":"Unable to parse episodes in the release"}"#,
+            );
+        });
+        let client = Client::new(Kind::Sonarr, &format!("http://{addr}"), "secret");
+        let err = client
+            .grab_for(target, &make_release("old-guid"))
+            .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(err.to_string(), "Unable to parse episodes in the release");
     }
 }

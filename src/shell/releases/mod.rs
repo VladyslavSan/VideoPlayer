@@ -14,7 +14,7 @@ use gpui::{Context, Entity, EventEmitter, SharedString};
 
 use super::preferences::Preferences;
 use super::replacing::Replacements;
-use crate::arr::{Client, Release, Replacement, Target};
+use crate::arr::{Client, GrabOutcome, Release, Replacement, Target};
 use crate::library::Db;
 use crate::motion::{self, APPEAR};
 
@@ -284,24 +284,58 @@ impl Releases {
                         true => client.files(source.target)?,
                         false => Vec::new(),
                     };
-                    client.grab(&sent)?;
-                    anyhow::Ok(old)
+                    let outcome = client.grab_for(source.target, &sent)?;
+                    anyhow::Ok((old, outcome))
                 })
                 .await;
             this.update(cx, |this, cx| {
+                let mut sent_old = None;
                 if let Some(panel) = this.state_mut().panels.get_mut(&key)
                     && panel.opened == opened
                 {
                     panel.grabbing = None;
-                    match &result {
-                        Ok(_) => panel.grabbed.push(guid.clone()),
+                    match result {
+                        Ok((old, GrabOutcome::Sent { guid: sent_guid, refreshed })) => {
+                            if let Some(fresh) = refreshed {
+                                if panel
+                                    .indexer
+                                    .as_deref()
+                                    .is_some_and(|i| !fresh.iter().any(|r| r.indexer == i))
+                                {
+                                    panel.indexer = None;
+                                }
+                                panel.list = ReleaseList::Ready(fresh);
+                            }
+                            panel.grabbed.push(sent_guid);
+                            sent_old = Some(old);
+                        }
+                        Ok((_, GrabOutcome::Gone { refreshed })) => {
+                            if panel
+                                .indexer
+                                .as_deref()
+                                .is_some_and(|i| !refreshed.iter().any(|r| r.indexer == i))
+                            {
+                                panel.indexer = None;
+                            }
+                            panel.list = ReleaseList::Ready(refreshed);
+                            eprintln!(
+                                "[releases] {}: release no longer offered after refresh",
+                                source.title
+                            );
+                            panel.error = Some(
+                                "That release is no longer offered by the indexer; the list has been refreshed.".into(),
+                            );
+                        }
                         Err(e) => {
                             let app = source.app();
+                            eprintln!("[releases] {}: {app} couldn't send it: {e:#}", source.title);
                             panel.error = Some(format!("{app} couldn't send it: {e:#}").into());
                         }
                     }
+                } else if let Ok((old, GrabOutcome::Sent { .. })) = result {
+                    sent_old = Some(old);
                 }
-                if let Ok(old) = result {
+                if let Some(old) = sent_old {
                     eprintln!("[releases] {}: sent a chosen release", source.title);
                     if !old.is_empty() {
                         let replacement = Replacement {
