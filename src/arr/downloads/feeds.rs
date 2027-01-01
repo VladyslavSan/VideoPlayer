@@ -233,6 +233,7 @@ mod tests {
             id: id.into(),
             download_id: Some(id.into()),
             series_id: None,
+            movie_id: None,
             subject: Subject::Unknown(id.into()),
             release: String::new(),
             quality: None,

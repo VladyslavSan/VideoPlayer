@@ -12,7 +12,7 @@ use gpui::{
 
 use crate::arr::connections::Id;
 use crate::arr::downloads::{
-    self, AppFeed, Downloads, Entry, Feed, Feeds, Quiet, Target, TitleIndex,
+    self, AppFeed, Downloads, Entry, Feed, Feeds, ImportActionState, Quiet, Target, TitleIndex,
 };
 use crate::arr::{self, Download, DownloadState, Event, Kind, Recent, Subject};
 use crate::library;
@@ -26,6 +26,7 @@ pub(in crate::shell) type Open<V> = fn(&mut V, &Target, &mut Context<V>);
 
 /// What the apps are doing as of one draw, and the library's titles.
 pub(in crate::shell) struct Activity {
+    downloads: Entity<Downloads>,
     feeds: Rc<Feeds>,
     titles: Rc<TitleIndex>,
     /// Unix seconds, for "3 min ago".
@@ -43,10 +44,11 @@ struct Listing<'a> {
 
 impl Activity {
     pub(in crate::shell) fn of(downloads: &Entity<Downloads>, cx: &App) -> Self {
-        let downloads = downloads.read(cx);
+        let model = downloads.read(cx);
         Self {
-            feeds: downloads.feeds(),
-            titles: downloads.titles(cx),
+            downloads: downloads.clone(),
+            feeds: model.feeds(),
+            titles: model.titles(cx),
             now: library::now(),
         }
     }
@@ -249,12 +251,85 @@ impl Activity {
                         .text_color(rgb(ERROR))
                         .child(download.messages.join(" · ")),
                 )
-            });
+            })
+            .children(self.action_strip(id, download, cx));
         let row = Row {
             id: format!("download-{}-{}-{}", id.server, id.kind.name(), download.id),
             target: self.titles.target(id.server, &download.subject),
         };
         activity_row(row, body, cx, open)
+    }
+
+    /// Compact inline resolve action strip for blocked Sonarr/Radarr downloads.
+    fn action_strip<V: 'static>(
+        &self,
+        id: Id,
+        download: &Download,
+        cx: &mut Context<V>,
+    ) -> Option<AnyElement> {
+        let action = downloads::blocked_action(id.kind, download);
+        let action_state = self
+            .downloads
+            .read(cx)
+            .import_action(id, &download.id)
+            .cloned();
+        if action.is_none() && action_state.is_none() {
+            return None;
+        }
+        let strip = match action_state {
+            Some(ImportActionState::Running) => div()
+                .flex()
+                .items_center()
+                .pt_1()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child("Working…"),
+            Some(ImportActionState::Triggered(msg)) => div()
+                .flex()
+                .items_center()
+                .pt_1()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(msg),
+            other => {
+                let action = action?;
+                let downloads_handle = self.downloads.clone();
+                let dl = download.clone();
+                let btn_id = format!("resolve-{}-{}-{}", id.server, id.kind.name(), download.id);
+                let button = div()
+                    .id(SharedString::from(btn_id))
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(rgba(0xffffff1a))
+                    .hover(|s| s.bg(rgba(0xffffff2c)))
+                    .cursor_pointer()
+                    .child(action.label())
+                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        downloads_handle.update(cx, |downloads, cx| {
+                            downloads.resolve_blocked(id, dl.clone(), cx);
+                        });
+                    }));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .pt_1()
+                    .child(button)
+                    .when_some(
+                        match other {
+                            Some(ImportActionState::Error(err)) => Some(err),
+                            _ => None,
+                        },
+                        |d, err| d.child(div().text_xs().text_color(rgb(ERROR)).child(err)),
+                    )
+            }
+        };
+        Some(strip.into_any_element())
     }
 
     fn recent_row<V: 'static>(

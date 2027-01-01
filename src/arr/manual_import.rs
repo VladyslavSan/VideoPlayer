@@ -53,12 +53,16 @@ pub struct ImportPlan {
 }
 
 impl ImportPlan {
-    /// True when this plan imports a replacement for every episode currently
-    /// owned by `old_here` in `season`. Refuses partial replacements so old
-    /// files are never deleted for episodes the download doesn't cover.
-    pub fn covers_old_files(&self, old_here: &[i64], episodes: &[Episode], season: u32) -> bool {
+    /// Verifies this plan imports a replacement for every episode currently
+    /// owned by `old_here` in `season`, returning a human-readable reason if not.
+    pub fn check_covers_old_files(
+        &self,
+        old_here: &[i64],
+        episodes: &[Episode],
+        season: u32,
+    ) -> std::result::Result<(), String> {
         if old_here.is_empty() {
-            return true;
+            return Ok(());
         }
         let plan_set: HashSet<i64> = self.episode_ids.iter().copied().collect();
         let season_eps: Vec<&Episode> = episodes
@@ -67,26 +71,62 @@ impl ImportPlan {
             .collect();
         let has_file_ids = season_eps.iter().any(|e| e.episode_file_id > 0);
         if has_file_ids {
+            let mut total: HashSet<i64> = HashSet::new();
+            let mut covered: HashSet<i64> = HashSet::new();
             for &old_id in old_here {
                 let mut matched_any = false;
                 for ep in season_eps.iter().filter(|e| e.episode_file_id == old_id) {
                     matched_any = true;
-                    if !plan_set.contains(&ep.id) {
-                        return false;
+                    total.insert(ep.id);
+                    if plan_set.contains(&ep.id) {
+                        covered.insert(ep.id);
                     }
                 }
                 if !matched_any {
-                    return false;
+                    return Err(format!(
+                        "couldn't verify coverage for existing file {old_id}"
+                    ));
                 }
             }
-            true
+            if covered.len() < total.len() {
+                return Err(format!(
+                    "download only covers {} of {} existing episode(s)",
+                    covered.len(),
+                    total.len()
+                ));
+            }
+            Ok(())
         } else {
-            plan_set.len() >= old_here.len()
-                && season_eps
-                    .iter()
-                    .filter(|e| e.has_file)
-                    .all(|e| plan_set.contains(&e.id))
+            let existing_ids: HashSet<i64> = season_eps
+                .iter()
+                .filter(|e| e.has_file)
+                .map(|e| e.id)
+                .collect();
+            let covered = existing_ids.intersection(&plan_set).count();
+            if covered < existing_ids.len() {
+                return Err(format!(
+                    "download only covers {covered} of {} existing episode(s)",
+                    existing_ids.len()
+                ));
+            }
+            if plan_set.len() < old_here.len() {
+                return Err(format!(
+                    "download only covers {} of {} existing file(s)",
+                    plan_set.len(),
+                    old_here.len()
+                ));
+            }
+            Ok(())
         }
+    }
+
+    /// True when this plan imports a replacement for every episode currently
+    /// owned by `old_here` in `season`. Refuses partial replacements so old
+    /// files are never deleted for episodes the download doesn't cover.
+    #[cfg(test)]
+    pub fn covers_old_files(&self, old_here: &[i64], episodes: &[Episode], season: u32) -> bool {
+        self.check_covers_old_files(old_here, episodes, season)
+            .is_ok()
     }
 }
 
@@ -130,12 +170,26 @@ impl Client {
         season: u32,
         allow_existing: bool,
     ) -> Result<Option<ImportPlan>> {
+        Ok(self
+            .plan_manual_import_explained(download_id, series_id, season, allow_existing)?
+            .ok())
+    }
+
+    /// Computes a safe `ManualImport` plan, returning a clear user-facing
+    /// reason when the download cannot be imported automatically.
+    pub fn plan_manual_import_explained(
+        &self,
+        download_id: &str,
+        series_id: i64,
+        season: u32,
+        allow_existing: bool,
+    ) -> Result<std::result::Result<ImportPlan, String>> {
         if self.kind != Kind::Sonarr {
-            return Ok(None);
+            return Ok(Err("ManualImport is only supported for Sonarr".into()));
         }
         let items = self.manual_import_files(download_id, Some(series_id))?;
         let episodes = self.episodes(series_id)?;
-        Ok(plan_manual_import(
+        Ok(plan_manual_import_explained(
             &items,
             series_id,
             season,
@@ -154,13 +208,40 @@ impl Client {
         season: u32,
         old_here: &[i64],
     ) -> Result<Option<ImportPlan>> {
+        Ok(self
+            .plan_replacement_manual_import_explained(download_id, series_id, season, old_here)?
+            .ok())
+    }
+
+    /// Computes a replacement `ManualImport` plan and verifies coverage,
+    /// returning a clear user-facing reason if unsafe.
+    pub fn plan_replacement_manual_import_explained(
+        &self,
+        download_id: &str,
+        series_id: i64,
+        season: u32,
+        old_here: &[i64],
+    ) -> Result<std::result::Result<ImportPlan, String>> {
         if self.kind != Kind::Sonarr {
-            return Ok(None);
+            return Ok(Err("ManualImport is only supported for Sonarr".into()));
         }
         let items = self.manual_import_files(download_id, Some(series_id))?;
         let episodes = self.episodes(series_id)?;
-        let plan = plan_manual_import(&items, series_id, season, &episodes, download_id, true);
-        Ok(plan.filter(|p| p.covers_old_files(old_here, &episodes, season)))
+        let plan = match plan_manual_import_explained(
+            &items,
+            series_id,
+            season,
+            &episodes,
+            download_id,
+            true,
+        ) {
+            Ok(plan) => plan,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        if let Err(reason) = plan.check_covers_old_files(old_here, &episodes, season) {
+            return Ok(Err(reason));
+        }
+        Ok(Ok(plan))
     }
 
     /// Submits a validated `ManualImport` command to Sonarr.
@@ -202,6 +283,7 @@ impl Client {
 /// Builds a strict 1-to-1 `ManualImport` plan for `season`, or `None` when
 /// any candidate file is ambiguous, already mapped with a non-mapping problem,
 /// or would silently overwrite an existing file when `!allow_existing`.
+#[cfg(test)]
 pub(super) fn plan_manual_import(
     items: &[ManualImportItem],
     series_id: i64,
@@ -210,12 +292,32 @@ pub(super) fn plan_manual_import(
     download_id: &str,
     allow_existing: bool,
 ) -> Option<ImportPlan> {
+    plan_manual_import_explained(
+        items,
+        series_id,
+        season,
+        episodes,
+        download_id,
+        allow_existing,
+    )
+    .ok()
+}
+
+/// Same as `plan_manual_import`, returning a concise user-facing reason on refusal.
+pub(super) fn plan_manual_import_explained(
+    items: &[ManualImportItem],
+    series_id: i64,
+    season: u32,
+    episodes: &[Episode],
+    download_id: &str,
+    allow_existing: bool,
+) -> std::result::Result<ImportPlan, String> {
     let season_episodes: Vec<&Episode> = episodes
         .iter()
         .filter(|e| e.season_number == season)
         .collect();
     if season_episodes.is_empty() {
-        return None;
+        return Err(format!("no episodes found for Season {season}"));
     }
 
     // Only filter extras when Sonarr hasn't mapped them to a real episode
@@ -241,14 +343,14 @@ pub(super) fn plan_manual_import(
         })
         .collect();
     if candidates.is_empty() {
-        return None;
+        return Err("no importable video files found in download".into());
     }
 
     // Never remap a file Sonarr already identified as belonging to another season.
     if candidates.iter().any(|item| {
         !item.episodes.is_empty() && item.episodes.iter().any(|e| e.season_number != season)
     }) {
-        return None;
+        return Err("download contains files from another season".into());
     }
 
     let is_mapped = |item: &ManualImportItem| -> bool {
@@ -256,15 +358,19 @@ pub(super) fn plan_manual_import(
     };
     let has_unmapped = candidates.iter().any(|item| !is_mapped(item));
     if !allow_existing && !has_unmapped {
-        return None;
+        return Err("Sonarr already mapped all files; check its rejection reason".into());
     }
     // Always enforce the rejection whitelist, even for replacements, so bad
     // files (e.g. "No audio", "Sample", "Corrupt") can never pass.
-    if candidates
+    if let Some(reason) = candidates
         .iter()
-        .any(|item| has_blocking_rejection(item, allow_existing))
+        .find_map(|item| first_blocking_rejection(item, allow_existing))
     {
-        return None;
+        return Err(if reason.is_empty() {
+            "rejected by Sonarr".into()
+        } else {
+            format!("rejected by Sonarr ({reason})")
+        });
     }
 
     // Track per-candidate episode ids; fill already-mapped ones first.
@@ -291,24 +397,33 @@ pub(super) fn plan_manual_import(
         let stem = cleaned_stem(file_label(candidates[i]));
         match parse_explicit_episodes(&stem, season) {
             ExplicitParse::Matched(nums) => {
-                let ids = resolve_episode_numbers(&nums, &season_episodes)?;
+                let ids = resolve_episode_numbers(&nums, &season_episodes).ok_or_else(|| {
+                    format!("filenames didn't match unique episodes in Season {season}")
+                })?;
                 resolved[i] = Some(ids);
             }
-            ExplicitParse::WrongSeason => return None,
+            ExplicitParse::WrongSeason => {
+                return Err("filenames reference a different season".into());
+            }
             ExplicitParse::None => still_unmapped.push((i, stem)),
         }
     }
 
     if still_unmapped.len() >= 2 {
         let stems: Vec<&str> = still_unmapped.iter().map(|(_, s)| s.as_str()).collect();
-        let nums = parse_batch_diff(&stems)?;
+        let nums = parse_batch_diff(&stems)
+            .ok_or_else(|| "couldn't match filenames to episodes unambiguously".to_string())?;
         for ((idx, _), num) in still_unmapped.into_iter().zip(nums) {
-            let ids = resolve_episode_numbers(&[num], &season_episodes)?;
+            let ids = resolve_episode_numbers(&[num], &season_episodes).ok_or_else(|| {
+                format!("filenames didn't match unique episodes in Season {season}")
+            })?;
             resolved[idx] = Some(ids);
         }
     } else if let Some((idx, stem)) = still_unmapped.pop() {
-        let num = parse_single_remaining(&stem)?;
-        let ids = resolve_episode_numbers(&[num], &season_episodes)?;
+        let num = parse_single_remaining(&stem)
+            .ok_or_else(|| "couldn't match filenames to episodes unambiguously".to_string())?;
+        let ids = resolve_episode_numbers(&[num], &season_episodes)
+            .ok_or_else(|| format!("filenames didn't match unique episodes in Season {season}"))?;
         resolved[idx] = Some(ids);
     }
 
@@ -316,14 +431,22 @@ pub(super) fn plan_manual_import(
     let mut used_ids: HashSet<i64> = HashSet::new();
     let mut files: Vec<Value> = Vec::with_capacity(candidates.len());
     for (item, ids) in candidates.into_iter().zip(resolved) {
-        let episode_ids = ids?;
+        let episode_ids =
+            ids.ok_or_else(|| "couldn't match filenames to episodes unambiguously".to_string())?;
         if episode_ids.is_empty() {
-            return None;
+            return Err(format!(
+                "filenames didn't match unique episodes in Season {season}"
+            ));
         }
-        let quality = item.quality.as_ref()?;
+        let quality = item
+            .quality
+            .as_ref()
+            .ok_or_else(|| "Sonarr couldn't determine video quality".to_string())?;
         for &id in &episode_ids {
             if !used_ids.insert(id) {
-                return None;
+                return Err(format!(
+                    "filenames didn't match unique episodes in Season {season}"
+                ));
             }
             if !allow_existing
                 && season_episodes
@@ -331,7 +454,7 @@ pub(super) fn plan_manual_import(
                     .find(|e| e.id == id)
                     .is_some_and(|e| e.has_file)
             {
-                return None;
+                return Err("one or more target episodes already have files".into());
             }
         }
         let mut entry = json!({
@@ -355,25 +478,25 @@ pub(super) fn plan_manual_import(
 
     let mut episode_ids: Vec<i64> = used_ids.into_iter().collect();
     episode_ids.sort_unstable();
-    Some(ImportPlan {
+    Ok(ImportPlan {
         mapped_episodes: episode_ids.len(),
         episode_ids,
         files,
     })
 }
 
-/// True when any Sonarr rejection on `item` is NOT on our whitelist of safe,
-/// ignorable parse/mapping (or, when `allow_existing`, replacement) rejections.
-fn has_blocking_rejection(item: &ManualImportItem, allow_existing: bool) -> bool {
-    item.rejections.iter().any(|r| {
-        let text = r
+/// Returns the first rejection text on `item` that is NOT on our whitelist of
+/// safe, ignorable parse/mapping (or, when `allow_existing`, replacement) rejections.
+fn first_blocking_rejection(item: &ManualImportItem, allow_existing: bool) -> Option<String> {
+    item.rejections.iter().find_map(|r| {
+        let raw = r
             .as_str()
             .or_else(|| r["reason"].as_str())
             .or_else(|| r["message"].as_str())
             .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        !is_ignorable_rejection(&text, allow_existing)
+            .trim();
+        let lower = raw.to_ascii_lowercase();
+        (!is_ignorable_rejection(&lower, allow_existing)).then(|| raw.to_string())
     })
 }
 

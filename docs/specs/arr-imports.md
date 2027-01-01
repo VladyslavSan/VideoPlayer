@@ -49,6 +49,10 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
     - Any error from Sonarr during planning or triggering `ManualImport` is caught and logged, `manual_import_attempted = true` is persisted, and the user is notified rather than retrying every minute forever.
   - **Regular downloads (`src/arr/downloads/mod.rs`):**
     - For any blocked single-season Sonarr download (excluding pure `"not a ... upgrade"` refusals), attempts `try_auto_manual_import(..., allow_existing = false)` once per `download_id`. On trigger, schedules a queue refresh after 5 seconds.
+  - **Downloads page & Activity tab (`src/arr/downloads/mod.rs`, `src/shell/downloads/rows.rs`):**
+    - Blocked (`State::ImportBlocked`) rows show a one-click **Replace existing** (when Sonarr/Radarr refused for upgrade/existing-file reasons) or **Import** button (for unmapped Sonarr downloads).
+    - Runs the same hardened planning checks (`plan_replacement_manual_import_explained` / `plan_manual_import_explained`) with full old-file episode coverage verification before deleting any existing file, showing inline progress (`Working…` / `Replacing N episode(s)…`) or the exact refusal reason on error.
+    - Clicking the button stops event propagation so it resolves in place without navigating away.
 
 ### Edge cases
 - **No silent overwrites:** When `allow_existing == false`, `plan_manual_import` returns `None` if all candidate files were already mapped by Sonarr, if any candidate has a non-whitelisted rejection, or if any target episode already has `has_file == true`.
@@ -77,3 +81,7 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
 - `src/shell/replacing.rs`:
   - `tests::bad_or_partial_download_deletes_no_old_files`
   - `tests::sonarr_error_marks_manual_import_attempted`
+- `src/arr/downloads/mod.rs`:
+  - `tests::blocked_action_classifies_sonarr_and_radarr_downloads`
+  - `tests::resolve_blocked_replaces_full_cyrillic_season_pack`
+  - `tests::resolve_blocked_refuses_partial_or_bad_replacement_without_deleting`

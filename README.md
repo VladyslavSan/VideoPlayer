@@ -112,7 +112,7 @@ Each Jellyfin server can connect its own Sonarr and Radarr under **Settings → 
 
 - **Missing episodes & downloads:** Shows display missing aired episodes per season alongside the next air date and a **Download** button that monitors the season and starts a search.
 - **Choose Release:** Opens interactive indexer search with quality, size, seeders, age, indexer, languages, and custom format score. Approved picks are highlighted, rejected releases fold away with reasons, and grabbing a replacement keeps your existing file until the new download finishes.
-- **Downloads:** Shows active downloads (one row per release or season pack) with progress, size, ETA, client, and error details, plus **Recently** imported/grabbed/failed items below. Read-only, polling every 5 s while open and once a minute otherwise (paused during playback).
+- **Downloads:** Shows active downloads (one row per release or season pack) with progress, size, ETA, client, and error details, plus **Recently** imported/grabbed/failed items below. Blocked Sonarr/Radarr downloads offer one-click **Replace existing** / **Import** actions after running safety checks (no need to open the Sonarr/Radarr web UI). Polls every 5 s while open and once a minute otherwise (paused during playback).
 - **Add from Search:** Typing 3+ characters in the search bar queries Sonarr and Radarr too, suggesting root folders, quality profiles, tags, and series type based on your existing library (separating anime and non-anime folders automatically). Posters load from TVDB and TMDB.
 
 ### Architecture

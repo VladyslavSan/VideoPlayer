@@ -320,6 +320,7 @@ mod tests {
             id: "A".into(),
             download_id: Some("A".into()),
             series_id: None,
+            movie_id: None,
             subject: Subject::Movie {
                 title: "Weathering with You".into(),
                 year: Some(2019),

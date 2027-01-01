@@ -147,6 +147,8 @@ pub struct Download {
     pub download_id: Option<String>,
     /// Sonarr's series id when reported by the queue endpoint.
     pub series_id: Option<i64>,
+    /// Radarr's movie id when reported by the queue endpoint.
+    pub movie_id: Option<i64>,
     pub subject: Subject,
     /// The release's name.
     pub release: String,
@@ -272,6 +274,7 @@ pub(super) struct QueueRecord {
     series_id: Option<i64>,
     episode: Option<EpisodeRef>,
     movie: Option<MovieRef>,
+    movie_id: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -342,11 +345,15 @@ pub(super) fn downloads(records: Vec<QueueRecord>) -> Vec<Download> {
             .clone()
             .unwrap_or_else(|| format!("queue-{}", record.id));
         let series_id = record.series_id;
+        let movie_id = record.movie_id;
         let release = record.title.clone().unwrap_or_default();
         let subject = subject(record.series, record.episode, record.movie, &release);
         if let Some(&i) = index.get(&id) {
             if out[i].series_id.is_none() {
                 out[i].series_id = series_id;
+            }
+            if out[i].movie_id.is_none() {
+                out[i].movie_id = movie_id;
             }
             out[i].subject.add_episodes(&subject);
             continue;
@@ -369,6 +376,7 @@ pub(super) fn downloads(records: Vec<QueueRecord>) -> Vec<Download> {
             id,
             download_id,
             series_id,
+            movie_id,
             subject,
             release,
             quality: record.quality.as_ref().and_then(quality_name),
