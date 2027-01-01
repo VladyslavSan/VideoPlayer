@@ -571,7 +571,7 @@ mod tests {
             &mut fresh,
             1,
             vec![pushed("a", 0, false, None)],
-            Instant::now(),
+            before + Duration::from_secs(1),
         );
         assert!(changed.is_empty());
         // Nothing changed, so views' snapshots are still the catalog itself.

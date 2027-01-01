@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Builds "Video Player.app" (universal: Apple Silicon and Intel) into
+# Builds "Video Player.app" (Apple Silicon, arm64) into
 # target/bundle, with libmpv in Contents/Frameworks, and zips it.
 #   scripts/bundle-macos.sh [version]      version defaults to Cargo.toml's
-# Needs both Rust targets (the build fetches libmpv itself):
-#   rustup target add aarch64-apple-darwin x86_64-apple-darwin
+# Needs the arm64 Rust target (the build fetches libmpv itself):
+#   rustup target add aarch64-apple-darwin
 # The app is signed ad hoc (no Apple developer certificate), so the first
 # launch of a downloaded copy needs right-click > Open, or:
 #   xattr -dr com.apple.quarantine "/Applications/Video Player.app"
@@ -16,16 +16,12 @@ mpv="${MPV_LIB_DIR:-$root/third_party/mpv}"
 out="$root/target/bundle"
 app="$out/Video Player.app"
 
-for target in aarch64-apple-darwin x86_64-apple-darwin; do
-  cargo build --release --target "$target"
-done
+cargo build --release --target aarch64-apple-darwin
 
 rm -rf "$out"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
 exe="$app/Contents/MacOS/video-player"
-lipo -create -output "$exe" \
-  target/aarch64-apple-darwin/release/video-player \
-  target/x86_64-apple-darwin/release/video-player
+cp target/aarch64-apple-darwin/release/video-player "$exe"
 # Development builds also look for libmpv in third_party/mpv; the app doesn't.
 install_name_tool -delete_rpath "$mpv" "$exe"
 cp "$mpv"/*.dylib "$app/Contents/Frameworks/"
@@ -75,7 +71,7 @@ done
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 
-zip="$out/VideoPlayer-$version-macos-universal.zip"
+zip="$out/VideoPlayer-$version-macos-arm64.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$zip"
 echo "Built $app"
 echo "Zipped $zip"

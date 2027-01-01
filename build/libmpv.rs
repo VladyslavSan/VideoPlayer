@@ -22,19 +22,20 @@ pub struct Pinned {
     unpack: fn(&[u8], &Path) -> Result<(), String>,
 }
 
-/// mpv's own LGPL build of libmpv (LGPLv3, no GPL parts), x64.
+/// libmpv for Windows x86_64, built by the VladyslavSan/mpv fork (mpv 0.42,
+/// LGPL-2.1).
 pub const WINDOWS: Pinned = Pinned {
-    url: "https://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip",
-    sha256: "8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce",
+    url: "https://github.com/VladyslavSan/mpv/releases/download/vp-v0.42.0-3/libmpv-vp-v0.42.0-3-windows-x86_64.zip",
+    sha256: "7a3878f37284f8887bc00e8238a97dfbdde6f49566f423b4150d628e89a5215c",
     unpack: unpack_windows,
 };
 
 /// libmpv for macOS, built by the VladyslavSan/mpv fork (mpv 0.42, LGPL):
-/// universal (arm64 + x86_64) dylibs with OpenGL rendering and
+/// arm64 (Apple Silicon) dylibs with OpenGL rendering and
 /// VideoToolbox decoding, all using @rpath, plus the licenses.
 pub const MACOS: Pinned = Pinned {
-    url: "https://github.com/VladyslavSan/mpv/releases/download/vp-v0.42.0-1/libmpv-vp-v0.42.0-1-macos-universal.tar.gz",
-    sha256: "0c2fd3572c9128c6629e7e82afd923cf2aa8f6e2d850d7385634ca28c5d32f4e",
+    url: "https://github.com/VladyslavSan/mpv/releases/download/vp-v0.42.0-3/libmpv-vp-v0.42.0-3-macos-arm64.tar.gz",
+    sha256: "1658a9ebfa8d534f470ae692796b2ad4c3ea303c4e1246026534511b0f6fe3ec",
     unpack: unpack_macos,
 };
 
