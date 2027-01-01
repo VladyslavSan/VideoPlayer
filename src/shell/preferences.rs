@@ -38,6 +38,8 @@ const OPENSUBTITLES_USER: &str = "opensubtitles_user";
 const SUBTITLE_SEARCH_LANGUAGE: &str = "subtitle_search_language";
 const POSTER_REST: &str = "poster_brightness";
 const POSTER_LIT: &str = "poster_hover_brightness";
+/// Whether adding a show or movie starts searching right away.
+const ADD_SEARCH: &str = "arr_add_search";
 /// Poster brightness at rest and lit, as fractions of the picture's own.
 const DEFAULT_POSTER_REST: f32 = 0.8;
 const DEFAULT_POSTER_LIT: f32 = 1.0;
@@ -236,6 +238,15 @@ impl<'a> Preferences<'a> {
         }
     }
 
+    /// Whether adding a show or movie starts searching right away.
+    pub(super) fn add_search(self) -> bool {
+        self.flag(ADD_SEARCH).unwrap_or(true)
+    }
+
+    pub(super) fn set_add_search(self, search: bool) {
+        self.set_flag(ADD_SEARCH, search);
+    }
+
     /// How bright posters are, at rest and under the mouse.
     pub(super) fn poster_light(self) -> Light {
         let read = |key: &str, default: f32| {
@@ -308,6 +319,7 @@ mod tests {
         assert_eq!(preferences.volume(), 100.0);
         assert_eq!(preferences.quality(1), Quality::Original);
         assert!(preferences.media_skip_buttons());
+        assert!(preferences.add_search());
         assert!(!preferences.sound_on());
         assert_eq!(preferences.sound_settings(), SoundSettings::default());
         assert_eq!(
@@ -403,6 +415,18 @@ mod tests {
         assert_eq!(db.setting(POSTER_LIT)?, None);
         db.set_setting(POSTER_REST, "5")?;
         assert_eq!(preferences.poster_light().rest, DIMMEST);
+        Ok(())
+    }
+
+    #[test]
+    fn add_search_preference_is_remembered() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let preferences = Preferences::of(&db);
+        assert!(preferences.add_search());
+        preferences.set_add_search(false);
+        assert!(!preferences.add_search());
+        preferences.set_add_search(true);
+        assert!(preferences.add_search());
         Ok(())
     }
 }

@@ -18,6 +18,7 @@ use gpui::{
 use super::{Pages, fnv, noun, subject};
 use crate::arr::connections::{ConnectedApp, Id};
 use crate::arr::{AddOptions, Candidate, Kind, Monitor, Setup};
+use crate::shell::preferences::Preferences;
 use crate::shell::radarr::MovieKey;
 use crate::shell::widgets::{self, Choices, chips};
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT};
@@ -69,8 +70,9 @@ enum Poster {
     Failed,
 }
 
-#[derive(Default)]
 pub(super) struct Finder {
+    /// Whether adding a show or movie starts searching right away.
+    add_search: bool,
     /// What was last typed (and is, or will be, looked up).
     query: String,
     /// The app it's looked up in (typed on its page); None for all.
@@ -85,7 +87,27 @@ pub(super) struct Finder {
     opened: HashMap<ResultKey, Candidate>,
 }
 
+impl Default for Finder {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl Finder {
+    pub(super) fn new(add_search: bool) -> Self {
+        Self {
+            add_search,
+            query: String::new(),
+            scope: None,
+            lookups: HashMap::new(),
+            setups: HashMap::new(),
+            form: None,
+            added: HashMap::new(),
+            posters: HashMap::new(),
+            opened: HashMap::new(),
+        }
+    }
+
     /// Takes what's typed now. False if it's what was typed before;
     /// otherwise the last results and the open form are gone.
     fn retype(&mut self, query: &str, scope: Option<Id>) -> bool {
@@ -447,7 +469,7 @@ impl Pages {
             root,
             profile,
             monitor: Monitor::All,
-            search: !coming,
+            search: !coming && self.finder.add_search,
         };
         if let Some(form) = &mut self.finder.form {
             form.options = Some(options);
@@ -915,7 +937,12 @@ impl Pages {
             children.push(chips(
                 choices("add-search", "Then", then),
                 cx,
-                |this: &mut Self, i| this.change_options(|o, _| o.search = i == 0),
+                |this: &mut Self, i| {
+                    let search = i == 0;
+                    this.finder.add_search = search;
+                    Preferences::of(&this.profile.db).set_add_search(search);
+                    this.change_options(|o, _| o.search = search);
+                },
             ));
         }
         children
@@ -1051,5 +1078,15 @@ mod tests {
             note.as_deref(),
             Some("12 of the 12 shows here are anime. It's tagged “anime”, “?”, like most of them.")
         );
+    }
+
+    #[test]
+    fn retyping_keeps_the_remembered_add_search_choice() {
+        assert!(Finder::default().add_search);
+        let mut finder = Finder::new(false);
+        assert!(finder.retype("dark", None));
+        assert!(!finder.add_search);
+        assert!(finder.retype("darker", None));
+        assert!(!finder.add_search);
     }
 }

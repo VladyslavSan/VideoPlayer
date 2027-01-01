@@ -12,6 +12,7 @@ use gpui::{AppContext as _, Context, Entity, EventEmitter};
 
 use super::cards::Cards;
 use super::page_motion::Motion;
+use super::preferences::Preferences;
 use super::releases::Releases;
 use super::season_block;
 use super::seasons::Seasons;
@@ -127,6 +128,7 @@ impl Pages {
             .detach();
             input
         });
+        let add_search = Preferences::of(&profile.db).add_search();
         Self {
             profile,
             catalog: library.read(cx).catalog(),
@@ -140,7 +142,7 @@ impl Pages {
             seasons: Seasons::new(),
             names,
             lists: tracked_list::Lists::default(),
-            finder: finder::Finder::default(),
+            finder: finder::Finder::new(add_search),
             found: found_page::FoundPages::default(),
             movie_requests: HashMap::new(),
         }
