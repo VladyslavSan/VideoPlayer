@@ -213,6 +213,7 @@ mod tests {
             overview: None,
             runtime: None,
             finale_type: None,
+            absolute_episode_number: None,
         }
     }
 

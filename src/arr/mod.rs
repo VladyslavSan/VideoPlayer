@@ -16,6 +16,7 @@ mod add;
 pub mod connections;
 pub mod downloads;
 mod library;
+mod manual_import;
 mod metadata;
 mod picture;
 mod release_tags;
@@ -26,10 +27,13 @@ pub use add::{AddOptions, Candidate, Monitor, Setup};
 #[cfg(test)]
 pub use add::{Habits, RootFolder, Tag};
 pub use library::{Art, Have, MovieState, Tracked};
+pub use manual_import::AutoImportOutcome;
 pub use metadata::{Collection, CollectionMovie, MetaEpisode, show_episodes};
 pub use picture::readable;
 pub use release_tags::tags as release_tags;
-pub use replace::{Replacement, Step as ReplaceStep, Target, step as replace_step};
+pub use replace::{
+    Replacement, Step as ReplaceStep, Target, refused_as_no_better, step as replace_step,
+};
 pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,6 +120,8 @@ pub struct Episode {
     /// "season", "series" or "midseason" when it ends one of those.
     #[serde(default)]
     pub finale_type: Option<String>,
+    #[serde(default)]
+    pub absolute_episode_number: Option<u32>,
 }
 
 /// An indexer set up in Sonarr.

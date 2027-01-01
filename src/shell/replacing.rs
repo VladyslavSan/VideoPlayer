@@ -18,7 +18,9 @@ use super::page_motion::Motion;
 use super::preferences::Preferences;
 use super::releases::note;
 use crate::arr::connections::{Connections, Id};
-use crate::arr::{Client, Download, ReplaceStep, Replacement, Target};
+use crate::arr::{
+    AutoImportOutcome, Client, Download, DownloadState, ReplaceStep, Replacement, Target,
+};
 use crate::library::Db;
 use crate::motion::APPEAR;
 use crate::notify::{self, Notice};
@@ -176,7 +178,9 @@ impl Replacements {
             this.update(cx, |this, cx| {
                 this.checking.remove(&key);
                 match result {
-                    Ok((step, downloads)) => this.took(key, step, &downloads, cx),
+                    Ok((step, downloads, manual_import_tried)) => {
+                        this.took(key, step, &downloads, manual_import_tried, cx)
+                    }
                     Err(e) => eprintln!("[replacing] {}: {e:#}", key.1.kind().name()),
                 }
             })
@@ -191,6 +195,7 @@ impl Replacements {
         key: Key,
         step: ReplaceStep,
         downloads: &[Download],
+        manual_import_tried: bool,
         cx: &mut Context<Self>,
     ) {
         let now = crate::library::now();
@@ -201,6 +206,9 @@ impl Replacements {
         let replacement = &mut self.list[index];
         if !downloads.is_empty() {
             replacement.seen = true;
+        }
+        if manual_import_tried {
+            replacement.manual_import_attempted = true;
         }
         let app = key.1.kind().name();
         let ended = match step {
@@ -326,25 +334,76 @@ fn status(progress: Progress, seen: bool, app: &str) -> String {
 
 /// Asks where the replacement is and, once its download has finished but
 /// was refused as no better, deletes the old files and has it imported.
+/// For blocked Sonarr season downloads, also tries one automated
+/// `ManualImport` when filenames can be mapped 1-to-1 unambiguously.
 fn advance(
     client: &Client,
     replacement: &Replacement,
-) -> anyhow::Result<(ReplaceStep, Vec<Download>)> {
+) -> anyhow::Result<(ReplaceStep, Vec<Download>, bool)> {
     let downloads = client.downloads_of(replacement.target)?;
     let files = client.files(replacement.target)?;
     let now = crate::library::now();
-    let step = crate::arr::replace_step(replacement, &downloads, &files, now);
+    let mut step = crate::arr::replace_step(replacement, &downloads, &files, now);
+    let matching: Vec<Download> = replacement
+        .matching(&downloads)
+        .into_iter()
+        .cloned()
+        .collect();
+    let mut manual_import_tried = false;
+
     if let ReplaceStep::Swap(old) = &step {
         for id in old {
             client.delete_file(replacement.target, *id)?;
         }
         client.import_finished()?;
+    } else if let Target::Season { series, season } = replacement.target
+        && !replacement.manual_import_attempted
+        && let Some(dl_id) = matching
+            .iter()
+            .find(|d| d.state == DownloadState::ImportBlocked)
+            .and_then(|d| d.download_id.as_deref())
+    {
+        if replacement.swapped.is_some() {
+            // Case A: old files already deleted, yet Sonarr still blocks import.
+            manual_import_tried = true;
+            if let AutoImportOutcome::Triggered(n) =
+                client.try_auto_manual_import(dl_id, series, season, true)?
+            {
+                eprintln!(
+                    "[replacing] {}: triggered ManualImport for {n} episode(s)",
+                    replacement.title
+                );
+                step = ReplaceStep::Wait;
+            }
+        } else if matches!(step, ReplaceStep::Stuck(_)) {
+            // Case B: mixed refusal (e.g. "not an upgrade" + unparsed file).
+            // Only delete old files if a safe 1-to-1 import plan exists first.
+            if let Some(plan) = client.plan_auto_manual_import(dl_id, series, season, true)? {
+                let old_here: Vec<i64> = replacement
+                    .old_files
+                    .iter()
+                    .copied()
+                    .filter(|id| files.contains(id))
+                    .collect();
+                for id in &old_here {
+                    client.delete_file(replacement.target, *id)?;
+                }
+                eprintln!(
+                    "[replacing] {}: deleted {} old file(s) and triggered ManualImport for {} episode(s)",
+                    replacement.title,
+                    old_here.len(),
+                    plan.mapped_episodes
+                );
+                client.run_manual_import(&plan.files)?;
+                manual_import_tried = true;
+                step = ReplaceStep::Swap(old_here);
+            } else {
+                manual_import_tried = true;
+            }
+        }
     }
-    let matching = downloads
-        .into_iter()
-        .filter(|d| replacement.matches(d))
-        .collect();
-    Ok((step, matching))
+
+    Ok((step, matching, manual_import_tried))
 }
 
 #[cfg(test)]

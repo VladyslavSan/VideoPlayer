@@ -1,0 +1,64 @@
+# Sonarr & Radarr Imports & Replacements
+
+VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not fork or host. This spec documents how replacements stay linked to their downloads across mismatched tracker/torrent names and how unmapped Sonarr downloads are imported automatically.
+
+## 1. Cross-Language / Mismatched Replacement Matching
+
+### Backend quirk
+- Indexers often report an English or romanized release title (e.g. `Nippon Sangoku (S1) (2026) WEBRip Ai Rem 1080p ...`), while qBittorrent/Sonarr report the torrent's internal folder/display name in another language (e.g. Cyrillic `Три нації багряного сонця [РГ][1080p x265]`).
+- Sonarr/Radarr refuse replacement downloads with `"Not a quality revision upgrade..."` / `"Not an upgrade..."` / `"Not a Custom Format upgrade..."`, accompanied by the summary line `"One or more episodes expected in this release were not imported or missing..."`.
+- Previously, `Replacement::matches` stripped all non-ASCII characters and matched only by release title, so cross-language torrents were never recognized and the old files were never deleted to unblock the swap.
+
+### Our behavior
+- `release_key` (`src/arr/replace.rs`) preserves Unicode alphanumeric characters (lowercased) instead of ASCII-only.
+- Before calling `grab_for` for a replacement, `Releases::grab` (`src/shell/releases/mod.rs`) snapshots `prior_downloads` — the queue `Download::id`s already present for that target.
+- `Replacement::matching(downloads)` resolves the replacement's download(s) by:
+  1. Title match (`self.matches(d)`) first.
+  2. If no title matches and `prior_downloads` was recorded, the **single** newly appeared download whose `id` is not in `prior_downloads`.
+- `step()` and `advance()` both use `Replacement::matching`.
+
+### Edge cases
+- **Ambiguous new downloads:** If 2 or more unknown downloads appear after the snapshot, `Replacement::matching` returns empty and `step()` waits rather than guessing and deleting the wrong files.
+- **Legacy saved replacements:** `prior_downloads` and `manual_import_attempted` are `#[serde(default)]`, so existing saved replacements load cleanly without migration.
+
+## 2. Automated Sonarr `ManualImport`
+
+### Backend quirk
+- When a finished download uses non-English/Cyrillic filenames or bare anime numbering (`01`..`12`), Sonarr blocks the download (`trackedDownloadState: importBlocked`) even though every episode file is valid.
+- Sonarr exposes:
+  - `GET /api/v3/manualimport?downloadId=<id>&filterExistingFiles=false&seriesId=<id>` to list files and metadata (`quality`, `languages`, `folderName`, `releaseGroup`, `releaseType`, parsed `episodes`, `rejections`).
+  - `POST /api/v3/command` with `{ "name": "ManualImport", "importMode": "auto", "files": [...] }` to import explicitly mapped files.
+
+### Our behavior
+- `plan_manual_import` (`src/arr/manual_import.rs`) computes a validated 1-to-1 import plan:
+  1. Filters out extras/samples (`sample`, `trailer`, `extras`, `bonus`, `special`, `sp`, `ova`, `oad`, `ncop`, `nced`, `op`, `ed`, `opening`, `ending`, `creditless`, `pv`, `cm`, `menu`, `preview`, `teaser`, `recap`, including parent folders and numbered variants like `NCOP1` / `OVA1`).
+  2. Keeps files Sonarr already mapped to `season`.
+  3. Strips noise tokens (resolutions, codecs, audio channels, years, 8-hex CRC32 tags, `v2` revision suffixes) and parses unmapped files in three stages:
+     - **Stage A (explicit markers):** `S01E01` / `S01E01E02`, `1x05`, `E05` / `Ep 05` / `Episode 05`, Cyrillic `Серія 05` / `Серия 05` / `Випуск 05` (prefix or suffix), and `04 з 12` / `04 из 12` / `04 of 12`.
+     - **Stage B (batch diff across `>= 2` files):** isolates the single varying numeric slot across aligned tokens (or stripped common char prefix/suffix), ignoring constant numbers in titles like `Mob Psycho 100` or `86`.
+     - **Stage C (single remaining file):** strips season markers (`S01`, `Season 1`, `Сезон 1`) and accepts the lone remaining integer.
+  4. Resolves parsed episode numbers against `season` episodes by `episode_number`, falling back to `absolute_episode_number` (anime Season 2+).
+- Where it runs automatically:
+  - **Replacements (`src/shell/replacing.rs`):**
+    - After old files are already deleted (`swapped.is_some()`), if Sonarr still blocks import, runs `try_auto_manual_import(..., allow_existing = true)` once.
+    - Before deleting old files (`swapped.is_none()`), if a mixed refusal would leave the replacement `Stuck`, checks `plan_auto_manual_import(..., allow_existing = true)` **first** and only deletes old files when a valid 1-to-1 plan exists.
+  - **Regular downloads (`src/arr/downloads/mod.rs`):**
+    - For any blocked single-season Sonarr download (excluding pure `"not a ... upgrade"` refusals), attempts `try_auto_manual_import(..., allow_existing = false)` once per `download_id`. On trigger, schedules a queue refresh after 5 seconds.
+
+### Edge cases
+- **No silent overwrites:** When `allow_existing == false`, `plan_manual_import` returns `None` if all candidate files were already mapped by Sonarr, if any candidate has a hard rejection (`not a ... upgrade`, `already exists`, `sample`, `corrupt`, `unwanted`), or if any target episode already has `has_file == true`.
+- **Strict 1-to-1 mapping:** Missing `quality`, any unmapped non-extra file, an unresolvable episode number, or duplicate episode IDs across files aborts the plan (`None`).
+- **Single-attempt limit:** `manual_import_attempted` (replacements) and `auto_import_tried` (regular downloads) guarantee at most one `ManualImport` attempt per download/replacement; failures are logged to `app.log` and never loop.
+
+## 3. Enforcing Tests
+
+- `src/arr/replace.rs`:
+  - `tests::matches_cyrillic_torrent_name_via_prior_downloads_snapshot`
+  - `tests::release_key_handles_cyrillic_titles`
+- `src/arr/manual_import.rs`:
+  - `tests::maps_cyrillic_season_pack_and_ignores_extras`
+  - `tests::batch_diff_ignores_constant_numbers_in_title`
+  - `tests::resolves_absolute_numbering_for_season_two`
+  - `tests::parses_cyrillic_explicit_markers`
+  - `tests::enforces_safety_guardrails`
+  - `tests::try_auto_manual_import_posts_command_to_sonarr`

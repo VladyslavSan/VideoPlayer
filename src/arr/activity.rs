@@ -143,6 +143,10 @@ impl State {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Download {
     pub id: String,
+    /// The download client's own id when Sonarr/Radarr reported one.
+    pub download_id: Option<String>,
+    /// Sonarr's series id when reported by the queue endpoint.
+    pub series_id: Option<i64>,
     pub subject: Subject,
     /// The release's name.
     pub release: String,
@@ -265,6 +269,7 @@ pub(super) struct QueueRecord {
     download_client: Option<String>,
     quality: Option<Value>,
     series: Option<SeriesRef>,
+    series_id: Option<i64>,
     episode: Option<EpisodeRef>,
     movie: Option<MovieRef>,
 }
@@ -332,14 +337,17 @@ pub(super) fn downloads(records: Vec<QueueRecord>) -> Vec<Download> {
     let mut out: Vec<Download> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for record in records {
-        let id = record
-            .download_id
+        let download_id = record.download_id.filter(|d| !d.is_empty());
+        let id = download_id
             .clone()
-            .filter(|d| !d.is_empty())
             .unwrap_or_else(|| format!("queue-{}", record.id));
+        let series_id = record.series_id;
         let release = record.title.clone().unwrap_or_default();
         let subject = subject(record.series, record.episode, record.movie, &release);
         if let Some(&i) = index.get(&id) {
+            if out[i].series_id.is_none() {
+                out[i].series_id = series_id;
+            }
             out[i].subject.add_episodes(&subject);
             continue;
         }
@@ -359,6 +367,8 @@ pub(super) fn downloads(records: Vec<QueueRecord>) -> Vec<Download> {
         index.insert(id.clone(), out.len());
         out.push(Download {
             id,
+            download_id,
+            series_id,
             subject,
             release,
             quality: record.quality.as_ref().and_then(quality_name),

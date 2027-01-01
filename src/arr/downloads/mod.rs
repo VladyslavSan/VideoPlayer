@@ -9,8 +9,10 @@ use std::time::Instant;
 
 use gpui::{App, Context, Entity};
 
-use crate::arr::Subject;
 use crate::arr::connections::{self, ConnectedApp, Connections, Id};
+use crate::arr::{
+    AutoImportOutcome, Client, Download, DownloadState, Kind, Subject, refused_as_no_better,
+};
 use crate::library::Library;
 
 mod attention;
@@ -36,6 +38,8 @@ pub struct Downloads {
     titles: TitleCache,
     attention: Attention,
     polling: bool,
+    /// Download ids already checked once for automatic Sonarr `ManualImport`.
+    auto_import_tried: HashSet<String>,
 }
 
 impl Downloads {
@@ -56,6 +60,7 @@ impl Downloads {
             titles: TitleCache::default(),
             attention: Attention::default(),
             polling: false,
+            auto_import_tried: HashSet::new(),
         }
     }
 
@@ -141,6 +146,7 @@ impl Downloads {
     fn ask(&mut self, app: ConnectedApp, cx: &mut Context<Self>) {
         let ConnectedApp { id, client } = app;
         let previous = self.feeds.previous(id);
+        let import_client = client.clone();
         cx.spawn(async move |this, cx| {
             let (downloads, recent) = cx
                 .background_executor()
@@ -155,12 +161,89 @@ impl Downloads {
                 .await
                 .map_or_else(|e| (Err(e), None), |(d, r)| (Ok(d), r));
             this.update(cx, |this, cx| {
+                let to_import = if id.kind == Kind::Sonarr
+                    && let Ok(list) = &downloads
+                {
+                    this.pick_auto_imports(list)
+                } else {
+                    Vec::new()
+                };
                 let answer = Answer { downloads, recent };
                 Rc::make_mut(&mut this.feeds).answered(id, answer, Instant::now());
+                for (dl_id, series_id, season) in to_import {
+                    this.spawn_auto_import(import_client.clone(), dl_id, series_id, season, cx);
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
     }
+
+    /// Picks blocked Sonarr downloads that haven't been tried for automatic
+    /// `ManualImport` yet, recording each id so it's attempted at most once.
+    fn pick_auto_imports(&mut self, downloads: &[Download]) -> Vec<(String, i64, u32)> {
+        let mut out = Vec::new();
+        for download in downloads {
+            if download.state != DownloadState::ImportBlocked || refused_as_no_better(download) {
+                continue;
+            }
+            let (Some(dl_id), Some(series_id)) =
+                (download.download_id.as_deref(), download.series_id)
+            else {
+                continue;
+            };
+            let Some(season) = single_season(&download.subject) else {
+                continue;
+            };
+            if self.auto_import_tried.insert(dl_id.to_string()) {
+                out.push((dl_id.to_string(), series_id, season));
+            }
+        }
+        out
+    }
+
+    fn spawn_auto_import(
+        &self,
+        client: Client,
+        download_id: String,
+        series_id: i64,
+        season: u32,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let dl_id = download_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { client.try_auto_manual_import(&dl_id, series_id, season, false) },
+                )
+                .await;
+            match result {
+                Ok(AutoImportOutcome::Triggered(n)) => {
+                    eprintln!(
+                        "[downloads] auto ManualImport triggered for {n} episode(s) ({download_id})"
+                    );
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                    this.update(cx, |this, cx| this.refresh(cx)).ok();
+                }
+                Ok(AutoImportOutcome::Skipped) => {}
+                Err(e) => {
+                    eprintln!("[downloads] auto ManualImport failed ({download_id}): {e:#}");
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+/// The season number when all episodes of a download belong to one season.
+fn single_season(subject: &Subject) -> Option<u32> {
+    let Subject::Episodes { episodes, .. } = subject else {
+        return None;
+    };
+    let first = episodes.first()?.0;
+    episodes.iter().all(|(s, ..)| *s == first).then_some(first)
 }

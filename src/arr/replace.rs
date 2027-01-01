@@ -71,12 +71,41 @@ pub struct Replacement {
     /// When the old files were deleted for it, in Unix seconds.
     #[serde(default)]
     pub swapped: Option<i64>,
+    /// Queue download ids already present for this target before grabbing;
+    /// lets us recognize a new download whose torrent name is in another
+    /// language (e.g. Cyrillic torrent from an English tracker title).
+    #[serde(default)]
+    pub prior_downloads: Option<Vec<String>>,
+    /// Whether an automatic `ManualImport` has already been attempted.
+    #[serde(default)]
+    pub manual_import_attempted: bool,
 }
 
 impl Replacement {
-    /// Whether a queue entry belongs to the release this replacement sent.
+    /// Whether a queue entry belongs to the release this replacement sent
+    /// by release title.
     pub fn matches(&self, download: &Download) -> bool {
         self.release.is_empty() || same_release(&download.release, &self.release)
+    }
+
+    /// Queue entries belonging to this replacement: title matches first, or
+    /// the single newly appeared download if `prior_downloads` was recorded
+    /// and nothing matched by title.
+    pub fn matching<'a>(&self, downloads: &'a [Download]) -> Vec<&'a Download> {
+        let by_title: Vec<&Download> = downloads.iter().filter(|d| self.matches(d)).collect();
+        if !by_title.is_empty() {
+            return by_title;
+        }
+        if let Some(prior) = &self.prior_downloads {
+            let new_ones: Vec<&Download> = downloads
+                .iter()
+                .filter(|d| !prior.iter().any(|p| p == &d.id))
+                .collect();
+            if new_ones.len() == 1 {
+                return new_ones;
+            }
+        }
+        Vec::new()
     }
 }
 
@@ -107,7 +136,7 @@ const IMPORTS_WITHIN: i64 = 10 * 60;
 /// quality revision upgrade…", etc., besides the line saying some weren't
 /// imported. A file refused for anything else leaves it to be sorted out
 /// in the app.
-fn refused_as_no_better(download: &Download) -> bool {
+pub fn refused_as_no_better(download: &Download) -> bool {
     let says = |m: &String, what: &str| m.to_ascii_lowercase().contains(what);
     let no_better = |m: &String| says(m, "not a") && says(m, "upgrade");
     let some_not_imported = |m: &String| says(m, "not imported or missing");
@@ -123,8 +152,8 @@ fn release_key(name: &str) -> String {
         .find_map(|ext| trimmed.strip_suffix(ext))
         .unwrap_or(trimmed);
     base.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -137,10 +166,7 @@ fn same_release(a: &str, b: &str) -> bool {
 /// now.
 pub fn step(replacement: &Replacement, downloads: &[Download], files: &[i64], now: i64) -> Step {
     let name = replacement.target.kind().name();
-    let matching: Vec<&Download> = downloads
-        .iter()
-        .filter(|d| replacement.matches(d))
-        .collect();
+    let matching = replacement.matching(downloads);
     let old_here: Vec<i64> = (replacement.old_files.iter())
         .copied()
         .filter(|id| files.contains(id))
@@ -262,12 +288,16 @@ mod tests {
             sent: 1000,
             seen: false,
             swapped: None,
+            prior_downloads: None,
+            manual_import_attempted: false,
         }
     }
 
     fn download(state: State, messages: &[&str]) -> Download {
         Download {
             id: "A".into(),
+            download_id: Some("A".into()),
+            series_id: None,
             subject: Subject::Movie {
                 title: "Weathering with You".into(),
                 year: Some(2019),
@@ -441,5 +471,54 @@ mod tests {
         assert!(!r.matches(&other));
         r.release.clear();
         assert!(r.matches(&other));
+    }
+
+    #[test]
+    fn matches_cyrillic_torrent_name_via_prior_downloads_snapshot() {
+        let mut r = replacement();
+        r.target = Target::Season {
+            series: 417,
+            season: 1,
+        };
+        r.release =
+            "Nippon Sangoku (S1) (2026) WEBRip Ai Rem 1080p H.265 Ukr/Jap | Sub Ukr (S1)".into();
+        r.old_files = vec![10, 11];
+        r.prior_downloads = Some(vec!["OLD".into()]);
+
+        let mut old_dl = download(State::Downloading, &[]);
+        old_dl.id = "OLD".into();
+        old_dl.release = "Something Else".into();
+
+        let mut cyrillic_dl = download(
+            State::ImportBlocked,
+            &[
+                "One or more episodes expected in this release were not imported or missing from the release",
+                "Not a quality revision upgrade for existing episode file(s)",
+            ],
+        );
+        cyrillic_dl.id = "NEW".into();
+        cyrillic_dl.release = "Три нації багряного сонця [РГ][1080p x265]".into();
+
+        assert_eq!(
+            step(&r, &[old_dl.clone(), cyrillic_dl.clone()], &[10, 11], 2000),
+            Step::Swap(vec![10, 11])
+        );
+
+        // Two new unknown downloads: refuse to guess.
+        let mut second_new = cyrillic_dl.clone();
+        second_new.id = "NEW2".into();
+        assert_eq!(
+            step(&r, &[old_dl, cyrillic_dl, second_new], &[10, 11], 2000),
+            Step::Wait
+        );
+    }
+
+    #[test]
+    fn release_key_handles_cyrillic_titles() {
+        let mut r = replacement();
+        r.release = "Три нації багряного сонця [РГ][1080p x265]".into();
+        let mut dl = download(State::Downloading, &[]);
+        dl.release = "три нації багряного сонця (РГ) 1080p x265.mkv".into();
+        assert!(r.matches(&dl));
     }
 }

@@ -1,0 +1,954 @@
+//! Automated episode mapping for Sonarr's `ManualImport` API when Sonarr
+//! cannot parse filenames in a finished download (common with non-English /
+//! Cyrillic packs or bare-numbered anime folders).
+
+use std::collections::HashSet;
+
+use anyhow::{Result, bail};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{Client, Episode, Kind, encode};
+
+/// One candidate file returned by `GET /api/v3/manualimport`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ManualImportItem {
+    pub path: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub folder_name: Option<String>,
+    #[serde(default)]
+    pub episodes: Vec<ManualImportEpisode>,
+    #[serde(default)]
+    pub quality: Option<Value>,
+    #[serde(default)]
+    pub languages: Vec<Value>,
+    #[serde(default)]
+    pub release_group: Option<String>,
+    #[serde(default)]
+    pub indexer_flags: i64,
+    #[serde(default)]
+    pub release_type: Option<String>,
+    #[serde(default)]
+    pub rejections: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ManualImportEpisode {
+    pub id: i64,
+    pub season_number: u32,
+}
+
+/// A validated, unambiguous `ManualImport` payload ready to submit to Sonarr.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportPlan {
+    pub files: Vec<Value>,
+    pub mapped_episodes: usize,
+}
+
+/// Outcome of checking whether a blocked Sonarr download can be auto-imported.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoImportOutcome {
+    Triggered(usize),
+    Skipped,
+}
+
+impl Client {
+    /// Files Sonarr sees inside a finished download folder.
+    pub(super) fn manual_import_files(
+        &self,
+        download_id: &str,
+        series_id: Option<i64>,
+    ) -> Result<Vec<ManualImportItem>> {
+        let mut path = format!(
+            "/manualimport?downloadId={}&filterExistingFiles=false",
+            encode(download_id)
+        );
+        if let Some(series_id) = series_id {
+            path.push_str(&format!("&seriesId={series_id}"));
+        }
+        self.slow().get(&path)
+    }
+
+    /// Computes a safe, unambiguous `ManualImport` plan without sending it.
+    pub fn plan_auto_manual_import(
+        &self,
+        download_id: &str,
+        series_id: i64,
+        season: u32,
+        allow_existing: bool,
+    ) -> Result<Option<ImportPlan>> {
+        if self.kind != Kind::Sonarr {
+            return Ok(None);
+        }
+        let items = self.manual_import_files(download_id, Some(series_id))?;
+        let episodes = self.episodes(series_id)?;
+        Ok(plan_manual_import(
+            &items,
+            series_id,
+            season,
+            &episodes,
+            download_id,
+            allow_existing,
+        ))
+    }
+
+    /// Submits a validated `ManualImport` command to Sonarr.
+    pub fn run_manual_import(&self, files: &[Value]) -> Result<()> {
+        if self.kind != Kind::Sonarr {
+            bail!("ManualImport is only supported for Sonarr");
+        }
+        let command = json!({
+            "name": "ManualImport",
+            "importMode": "auto",
+            "files": files,
+        });
+        let _: Value = self.request("POST", "/command", Some(&command))?;
+        Ok(())
+    }
+
+    /// Attempts to map and submit an unmapped Sonarr download once.
+    pub fn try_auto_manual_import(
+        &self,
+        download_id: &str,
+        series_id: i64,
+        season: u32,
+        allow_existing: bool,
+    ) -> Result<AutoImportOutcome> {
+        let Some(plan) =
+            self.plan_auto_manual_import(download_id, series_id, season, allow_existing)?
+        else {
+            return Ok(AutoImportOutcome::Skipped);
+        };
+        eprintln!(
+            "[manual-import] series {series_id} season {season} ({download_id}): importing {} episode(s)",
+            plan.mapped_episodes
+        );
+        self.run_manual_import(&plan.files)?;
+        Ok(AutoImportOutcome::Triggered(plan.mapped_episodes))
+    }
+}
+
+/// Builds a strict 1-to-1 `ManualImport` plan for `season`, or `None` when
+/// any candidate file is ambiguous, already mapped with a non-mapping problem,
+/// or would silently overwrite an existing file when `!allow_existing`.
+pub(super) fn plan_manual_import(
+    items: &[ManualImportItem],
+    series_id: i64,
+    season: u32,
+    episodes: &[Episode],
+    download_id: &str,
+    allow_existing: bool,
+) -> Option<ImportPlan> {
+    let season_episodes: Vec<&Episode> = episodes
+        .iter()
+        .filter(|e| e.season_number == season)
+        .collect();
+    if season_episodes.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<&ManualImportItem> =
+        items.iter().filter(|item| !is_extra_file(item)).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let is_mapped = |item: &ManualImportItem| -> bool {
+        !item.episodes.is_empty() && item.episodes.iter().all(|e| e.season_number == season)
+    };
+    let has_unmapped = candidates.iter().any(|item| !is_mapped(item));
+    if !allow_existing {
+        if !has_unmapped {
+            return None;
+        }
+        if candidates.iter().any(|item| has_hard_rejection(item)) {
+            return None;
+        }
+    }
+
+    // Track per-candidate episode ids; fill already-mapped ones first.
+    let mut resolved: Vec<Option<Vec<i64>>> = candidates
+        .iter()
+        .map(|item| {
+            if is_mapped(item) {
+                Some(item.episodes.iter().map(|e| e.id).collect())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    // Parse remaining unmapped candidates in stages.
+    let unmapped_indices: Vec<usize> = resolved
+        .iter()
+        .enumerate()
+        .filter_map(|(i, eps)| eps.is_none().then_some(i))
+        .collect();
+
+    let mut still_unmapped: Vec<(usize, String)> = Vec::new();
+    for i in unmapped_indices {
+        let stem = cleaned_stem(file_label(candidates[i]));
+        let parsed = parse_explicit_episodes(&stem, season);
+        if let Some(nums) = parsed {
+            let ids = resolve_episode_numbers(&nums, &season_episodes)?;
+            resolved[i] = Some(ids);
+        } else {
+            still_unmapped.push((i, stem));
+        }
+    }
+
+    if still_unmapped.len() >= 2 {
+        let stems: Vec<&str> = still_unmapped.iter().map(|(_, s)| s.as_str()).collect();
+        let nums = parse_batch_diff(&stems)?;
+        for ((idx, _), num) in still_unmapped.into_iter().zip(nums) {
+            let ids = resolve_episode_numbers(&[num], &season_episodes)?;
+            resolved[idx] = Some(ids);
+        }
+    } else if let Some((idx, stem)) = still_unmapped.pop() {
+        let num = parse_single_remaining(&stem)?;
+        let ids = resolve_episode_numbers(&[num], &season_episodes)?;
+        resolved[idx] = Some(ids);
+    }
+
+    // Validate strict 1-to-1 invariants and build command payload.
+    let mut used_ids: HashSet<i64> = HashSet::new();
+    let mut files: Vec<Value> = Vec::with_capacity(candidates.len());
+    for (item, ids) in candidates.into_iter().zip(resolved) {
+        let episode_ids = ids?;
+        if episode_ids.is_empty() {
+            return None;
+        }
+        let quality = item.quality.as_ref()?;
+        for &id in &episode_ids {
+            if !used_ids.insert(id) {
+                return None;
+            }
+            if !allow_existing
+                && season_episodes
+                    .iter()
+                    .find(|e| e.id == id)
+                    .is_some_and(|e| e.has_file)
+            {
+                return None;
+            }
+        }
+        let mut entry = json!({
+            "path": item.path,
+            "folderName": item.folder_name.as_deref().unwrap_or(""),
+            "seriesId": series_id,
+            "episodeIds": episode_ids,
+            "quality": quality,
+            "languages": item.languages,
+            "indexerFlags": item.indexer_flags,
+            "downloadId": download_id,
+        });
+        if let Some(group) = item.release_group.as_deref().filter(|g| !g.is_empty()) {
+            entry["releaseGroup"] = json!(group);
+        }
+        if let Some(release_type) = item.release_type.as_deref().filter(|t| !t.is_empty()) {
+            entry["releaseType"] = json!(release_type);
+        }
+        files.push(entry);
+    }
+
+    Some(ImportPlan {
+        mapped_episodes: used_ids.len(),
+        files,
+    })
+}
+
+fn has_hard_rejection(item: &ManualImportItem) -> bool {
+    item.rejections.iter().any(|r| {
+        let text = r
+            .as_str()
+            .or_else(|| r["reason"].as_str())
+            .or_else(|| r["message"].as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        (text.contains("not a") && text.contains("upgrade"))
+            || text.contains("already exists")
+            || text.contains("sample")
+            || text.contains("corrupt")
+            || text.contains("unwanted")
+    })
+}
+
+fn file_label(item: &ManualImportItem) -> &str {
+    item.relative_path
+        .as_deref()
+        .or(item.name.as_deref())
+        .unwrap_or(&item.path)
+}
+
+/// True for samples, openings/endings, trailers, specials, OVAs, and extras
+/// folders so they don't derail season-pack mapping.
+fn is_extra_file(item: &ManualImportItem) -> bool {
+    const EXTRA_TOKENS: &[&str] = &[
+        "sample",
+        "samples",
+        "trailer",
+        "trailers",
+        "extras",
+        "extra",
+        "bonus",
+        "special",
+        "specials",
+        "sp",
+        "ova",
+        "oad",
+        "ncop",
+        "nced",
+        "op",
+        "ed",
+        "opening",
+        "ending",
+        "creditless",
+        "pv",
+        "cm",
+        "menu",
+        "menus",
+        "preview",
+        "teaser",
+        "recap",
+    ];
+    let rel = file_label(item).replace('\\', "/");
+    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
+    // Check any parent folder names verbatim.
+    for dir in parts.iter().rev().skip(1) {
+        let lower = dir.to_lowercase();
+        if EXTRA_TOKENS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    let filename = parts.last().copied().unwrap_or(&rel);
+    let stem = strip_extension(filename);
+    let lower = stem.to_lowercase();
+    lower.split(|c: char| !c.is_alphanumeric()).any(|tok| {
+        if EXTRA_TOKENS.contains(&tok) {
+            return true;
+        }
+        // Handle numbered extras like NCOP1, NCED02, OP1, ED2, SP01, OVA1.
+        for prefix in ["ncop", "nced", "ova", "oad", "op", "ed", "sp", "pv", "cm"] {
+            if let Some(rest) = tok.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+fn strip_extension(name: &str) -> &str {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 5 => stem,
+        _ => base,
+    }
+}
+
+/// Removes video/audio/codec/resolution/year/CRC noise so episode numbers stand out.
+fn cleaned_stem(name: &str) -> String {
+    let stem = strip_extension(name);
+    let mut s = stem.to_string();
+
+    // Remove bracketed CRC32 tags ([A1B2C3D4]) and years ((2026) / [2026]).
+    for (open, close) in [('[', ']'), ('(', ')')] {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(start) = rest.find(open) {
+            out.push_str(&rest[..start]);
+            let after_open = &rest[start + open.len_utf8()..];
+            if let Some(end) = after_open.find(close) {
+                let inside = after_open[..end].trim();
+                if is_crc_or_year(inside) {
+                    rest = &after_open[end + close.len_utf8()..];
+                    out.push(' ');
+                    continue;
+                }
+                out.push(open);
+                out.push_str(&after_open[..end + close.len_utf8()]);
+                rest = &after_open[end + close.len_utf8()..];
+            } else {
+                out.push(open);
+                rest = after_open;
+            }
+        }
+        out.push_str(rest);
+        s = out;
+    }
+
+    // Replace punctuation with spaces while preserving dots inside codecs like H.265 / DDP5.1.
+    let mut tokens: Vec<String> = Vec::new();
+    for raw in s.split([' ', '\t', '_', '[', ']', '(', ')', '|']) {
+        if raw.is_empty() {
+            continue;
+        }
+        let lower = raw.to_ascii_lowercase();
+        if is_noise_token(&lower) {
+            continue;
+        }
+        // Further split dotted tokens unless the whole token is noise.
+        for sub in raw.split('.') {
+            if sub.is_empty() {
+                continue;
+            }
+            let sub_lower = sub.to_ascii_lowercase();
+            if is_noise_token(&sub_lower) {
+                continue;
+            }
+            // Strip trailing revision tag like 01v2 -> 01.
+            tokens.push(strip_version_suffix(sub));
+        }
+    }
+    tokens.join(" ")
+}
+
+fn is_crc_or_year(inside: &str) -> bool {
+    if inside.len() == 8 && inside.chars().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    if inside.len() == 4
+        && inside.chars().all(|c| c.is_ascii_digit())
+        && let Ok(y) = inside.parse::<u32>()
+    {
+        return (1900..=2099).contains(&y);
+    }
+    false
+}
+
+fn is_noise_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "480p"
+            | "576p"
+            | "720p"
+            | "1080p"
+            | "1080i"
+            | "2160p"
+            | "4k"
+            | "1920x1080"
+            | "1280x720"
+            | "3840x2160"
+            | "x264"
+            | "x265"
+            | "h264"
+            | "h265"
+            | "h.264"
+            | "h.265"
+            | "hevc"
+            | "avc"
+            | "av1"
+            | "10bit"
+            | "8bit"
+            | "10-bit"
+            | "8-bit"
+            | "5.1"
+            | "7.1"
+            | "2.0"
+            | "aac2.0"
+            | "ddp5.1"
+            | "dd5.1"
+            | "ddp"
+            | "ac3"
+            | "eac3"
+            | "aac"
+            | "flac"
+            | "opus"
+            | "web-dl"
+            | "webdl"
+            | "webrip"
+            | "bdrip"
+            | "bluray"
+            | "remux"
+            | "hdr"
+            | "hdr10"
+            | "dv"
+    )
+}
+
+fn strip_version_suffix(tok: &str) -> String {
+    if let Some((num, ver)) = tok.rsplit_once(['v', 'V'])
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
+        && !ver.is_empty()
+        && ver.chars().all(|c| c.is_ascii_digit())
+    {
+        return num.to_string();
+    }
+    tok.to_string()
+}
+
+/// Stage A: explicit season/episode markers (Latin and Cyrillic).
+fn parse_explicit_episodes(stem: &str, expected_season: u32) -> Option<Vec<u32>> {
+    let lower = stem.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    // S01E01 / S01E01E02 / 1x05
+    for tok in &tokens {
+        if let Some(after_s) = tok.strip_prefix('s')
+            && let Some((s_part, e_part)) = after_s.split_once('e')
+            && !s_part.is_empty()
+            && s_part.chars().all(|c| c.is_ascii_digit())
+            && let Ok(s_num) = s_part.parse::<u32>()
+            && s_num == expected_season
+        {
+            let eps: Vec<u32> = e_part
+                .split('e')
+                .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                .filter_map(|p| p.parse::<u32>().ok())
+                .collect();
+            if !eps.is_empty() {
+                return Some(eps);
+            }
+        }
+        if let Some((s_part, e_part)) = tok.split_once('x')
+            && !s_part.is_empty()
+            && !e_part.is_empty()
+            && s_part.chars().all(|c| c.is_ascii_digit())
+            && e_part.chars().all(|c| c.is_ascii_digit())
+            && let (Ok(s_num), Ok(e_num)) = (s_part.parse::<u32>(), e_part.parse::<u32>())
+            && s_num == expected_season
+        {
+            return Some(vec![e_num]);
+        }
+    }
+
+    // E05 / Ep05
+    for tok in &tokens {
+        for prefix in ["ep", "e"] {
+            if let Some(rest) = tok.strip_prefix(prefix)
+                && !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_digit())
+                && let Ok(ep) = rest.parse::<u32>()
+            {
+                return Some(vec![ep]);
+            }
+        }
+    }
+
+    // Paired word markers: "Ep 05", "Episode 05", "Серія 05", "Серия 05", "Випуск 05".
+    for pair in tokens.windows(2) {
+        if matches!(
+            pair[0],
+            "ep" | "episode" | "серія" | "серия" | "випуск" | "выпуск"
+        ) && let Ok(ep) = pair[1].parse::<u32>()
+            && pair[1].chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(vec![ep]);
+        }
+        // "<ep> серія" / "<ep> серия"
+        if matches!(pair[1], "серія" | "серия" | "випуск" | "выпуск")
+            && pair[0].chars().all(|c| c.is_ascii_digit())
+            && let Ok(ep) = pair[0].parse::<u32>()
+        {
+            return Some(vec![ep]);
+        }
+    }
+
+    // "<ep> з <total>" / "<ep> из <total>" / "<ep> of <total>"
+    for triple in tokens.windows(3) {
+        if matches!(triple[1], "з" | "из" | "of")
+            && triple[0].chars().all(|c| c.is_ascii_digit())
+            && triple[2].chars().all(|c| c.is_ascii_digit())
+            && let (Ok(ep), Ok(total)) = (triple[0].parse::<u32>(), triple[2].parse::<u32>())
+            && total > 0
+            && ep <= total
+        {
+            return Some(vec![ep]);
+        }
+    }
+
+    None
+}
+
+/// Stage B: finds the single numeric slot that varies across all files in a pack
+/// (ignoring constant numbers in the title like `86` or `Mob Psycho 100`).
+fn parse_batch_diff(stems: &[&str]) -> Option<Vec<u32>> {
+    let token_lists: Vec<Vec<&str>> = stems
+        .iter()
+        .map(|s| {
+            s.split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect()
+        })
+        .collect();
+
+    // First try aligned numeric token slots when token counts match.
+    let first_len = token_lists.first()?.len();
+    if token_lists.iter().all(|t| t.len() == first_len) {
+        let mut varying_slots: Vec<Vec<u32>> = Vec::new();
+        for pos in 0..first_len {
+            let mut nums = Vec::with_capacity(token_lists.len());
+            let mut all_nums = true;
+            for list in &token_lists {
+                if list[pos].chars().all(|c| c.is_ascii_digit())
+                    && let Ok(n) = list[pos].parse::<u32>()
+                {
+                    nums.push(n);
+                } else {
+                    all_nums = false;
+                    break;
+                }
+            }
+            if all_nums {
+                let first = nums[0];
+                if nums.iter().any(|&n| n != first) {
+                    varying_slots.push(nums);
+                }
+            }
+        }
+        if varying_slots.len() == 1 {
+            return varying_slots.pop();
+        }
+    }
+
+    // Fallback: strip longest common char prefix & suffix across stems.
+    let char_lists: Vec<Vec<char>> = stems.iter().map(|s| s.chars().collect()).collect();
+    let min_len = char_lists.iter().map(Vec::len).min()?;
+    let mut prefix = 0;
+    while prefix < min_len
+        && char_lists
+            .iter()
+            .all(|c| c[prefix] == char_lists[0][prefix])
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < min_len - prefix
+        && char_lists
+            .iter()
+            .all(|c| c[c.len() - 1 - suffix] == char_lists[0][char_lists[0].len() - 1 - suffix])
+    {
+        suffix += 1;
+    }
+    // Expand outward while adjacent characters are ASCII digits (e.g. "01".."12" shares '0' or '1').
+    while prefix > 0 && char_lists.iter().all(|c| c[prefix - 1].is_ascii_digit()) {
+        prefix -= 1;
+    }
+    while suffix > 0
+        && char_lists
+            .iter()
+            .all(|c| c[c.len() - suffix].is_ascii_digit())
+    {
+        suffix -= 1;
+    }
+
+    let mut out = Vec::with_capacity(char_lists.len());
+    for chars in &char_lists {
+        let mid: String = chars[prefix..chars.len() - suffix].iter().collect();
+        let trimmed = mid.trim();
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        out.push(trimmed.parse::<u32>().ok()?);
+    }
+    Some(out)
+}
+
+/// Stage C: for a single remaining unmapped file, accept the lone integer left
+/// after stripping season markers (`S01`, `Season 1`, `Сезон 1`).
+fn parse_single_remaining(stem: &str) -> Option<u32> {
+    let lower = stem.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut nums = Vec::new();
+    let mut skip_next = false;
+    for tok in tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if matches!(tok, "season" | "сезон") {
+            skip_next = true;
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix('s')
+            && !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_digit())
+        {
+            continue;
+        }
+        if tok.chars().all(|c| c.is_ascii_digit())
+            && let Ok(n) = tok.parse::<u32>()
+        {
+            nums.push(n);
+        }
+    }
+    (nums.len() == 1).then(|| nums[0])
+}
+
+fn resolve_episode_numbers(nums: &[u32], season_episodes: &[&Episode]) -> Option<Vec<i64>> {
+    let mut ids = Vec::with_capacity(nums.len());
+    for &n in nums {
+        let ep = season_episodes
+            .iter()
+            .find(|e| e.episode_number == n)
+            .or_else(|| {
+                season_episodes
+                    .iter()
+                    .find(|e| e.absolute_episode_number == Some(n))
+            })?;
+        ids.push(ep.id);
+    }
+    Some(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn episode(id: i64, season: u32, number: u32, abs: Option<u32>, has_file: bool) -> Episode {
+        Episode {
+            id,
+            season_number: season,
+            episode_number: number,
+            title: None,
+            air_date_utc: None,
+            has_file,
+            overview: None,
+            runtime: None,
+            finale_type: None,
+            absolute_episode_number: abs,
+        }
+    }
+
+    fn item(path: &str, relative: &str) -> ManualImportItem {
+        ManualImportItem {
+            path: path.into(),
+            relative_path: Some(relative.into()),
+            name: None,
+            folder_name: Some("pack".into()),
+            episodes: Vec::new(),
+            quality: Some(json!({"quality": {"id": 15, "name": "WEBRip-1080p"}})),
+            languages: vec![json!({"id": 23, "name": "Ukrainian"})],
+            release_group: Some("RG".into()),
+            indexer_flags: 0,
+            release_type: Some("seasonPack".into()),
+            rejections: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn maps_cyrillic_season_pack_and_ignores_extras() {
+        let episodes: Vec<Episode> = (1..=12)
+            .map(|n| episode(100 + n as i64, 1, n, Some(n), false))
+            .collect();
+        let mut items: Vec<ManualImportItem> = (1..=12)
+            .map(|n| {
+                item(
+                    &format!("/downloads/pack/ep{n}.mkv"),
+                    &format!("Три нації багряного сонця [РГ] - {n:02} [1080p x265].mkv"),
+                )
+            })
+            .collect();
+        items.push(item("/downloads/pack/NCOP.mkv", "Extras/NCOP.mkv"));
+        items.push(item("/downloads/pack/sample.mkv", "sample.mkv"));
+
+        let plan = plan_manual_import(&items, 417, 1, &episodes, "DL1", false).unwrap();
+        assert_eq!(plan.mapped_episodes, 12);
+        assert_eq!(plan.files.len(), 12);
+        assert_eq!(plan.files[0]["episodeIds"], json!([101]));
+        assert_eq!(plan.files[11]["episodeIds"], json!([112]));
+        assert_eq!(plan.files[0]["seriesId"], 417);
+        assert_eq!(plan.files[0]["downloadId"], "DL1");
+    }
+
+    #[test]
+    fn batch_diff_ignores_constant_numbers_in_title() {
+        let episodes = vec![
+            episode(1, 1, 1, Some(1), false),
+            episode(2, 1, 2, Some(2), false),
+            episode(3, 1, 3, Some(3), false),
+        ];
+        let items = vec![
+            item("/d/1.mkv", "Mob Psycho 100 [1080p] - 01.mkv"),
+            item("/d/2.mkv", "Mob Psycho 100 [1080p] - 02.mkv"),
+            item("/d/3.mkv", "Mob Psycho 100 [1080p] - 03.mkv"),
+        ];
+        let plan = plan_manual_import(&items, 9, 1, &episodes, "DL", false).unwrap();
+        assert_eq!(plan.files[0]["episodeIds"], json!([1]));
+        assert_eq!(plan.files[1]["episodeIds"], json!([2]));
+        assert_eq!(plan.files[2]["episodeIds"], json!([3]));
+    }
+
+    #[test]
+    fn resolves_absolute_numbering_for_season_two() {
+        let episodes = vec![
+            episode(201, 2, 1, Some(13), false),
+            episode(202, 2, 2, Some(14), false),
+            episode(203, 2, 3, Some(15), false),
+        ];
+        let items = vec![
+            item("/d/13.mkv", "Show - 13 [1080p].mkv"),
+            item("/d/14.mkv", "Show - 14 [1080p].mkv"),
+            item("/d/15.mkv", "Show - 15 [1080p].mkv"),
+        ];
+        let plan = plan_manual_import(&items, 5, 2, &episodes, "DL", false).unwrap();
+        assert_eq!(plan.files[0]["episodeIds"], json!([201]));
+        assert_eq!(plan.files[2]["episodeIds"], json!([203]));
+    }
+
+    #[test]
+    fn parses_cyrillic_explicit_markers() {
+        let episodes = vec![
+            episode(3, 1, 3, None, false),
+            episode(4, 1, 4, None, false),
+            episode(5, 1, 5, None, false),
+        ];
+        let items = vec![
+            item("/d/3.mkv", "Серія 03.mkv"),
+            item("/d/4.mkv", "04 з 12.mkv"),
+            item("/d/5.mkv", "5 серия.mkv"),
+        ];
+        let plan = plan_manual_import(&items, 5, 1, &episodes, "DL", false).unwrap();
+        assert_eq!(plan.files[0]["episodeIds"], json!([3]));
+        assert_eq!(plan.files[1]["episodeIds"], json!([4]));
+        assert_eq!(plan.files[2]["episodeIds"], json!([5]));
+    }
+
+    #[test]
+    fn enforces_safety_guardrails() {
+        let episodes = vec![
+            episode(1, 1, 1, None, true), // already has a file
+            episode(2, 1, 2, None, false),
+        ];
+        let items = vec![item("/d/1.mkv", "Серія 01.mkv")];
+        // Regular auto-import refuses to overwrite existing file.
+        assert!(plan_manual_import(&items, 5, 1, &episodes, "DL", false).is_none());
+        // Replacement auto-import is allowed once explicitly requested.
+        assert!(plan_manual_import(&items, 5, 1, &episodes, "DL", true).is_some());
+
+        // Duplicate episode mapping is rejected.
+        let dup = vec![
+            item("/d/a.mkv", "Серія 02.mkv"),
+            item("/d/b.mkv", "Episode 2.mkv"),
+        ];
+        assert!(plan_manual_import(&dup, 5, 1, &episodes, "DL", false).is_none());
+
+        // Ambiguous single file with two unrelated integers is rejected.
+        let ambiguous = vec![item("/d/a.mkv", "Show 86 Part 2.mkv")];
+        assert!(plan_manual_import(&ambiguous, 5, 1, &episodes, "DL", false).is_none());
+
+        // Already-mapped file with quality rejection is skipped when !allow_existing.
+        let mut mapped = item("/d/2.mkv", "Show.S01E02.mkv");
+        mapped.episodes = vec![ManualImportEpisode {
+            id: 2,
+            season_number: 1,
+        }];
+        mapped.rejections = vec![json!({"reason": "Not an upgrade for existing episode file(s)"})];
+        assert!(plan_manual_import(&[mapped], 5, 1, &episodes, "DL", false).is_none());
+    }
+
+    #[test]
+    fn try_auto_manual_import_posts_command_to_sonarr() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let read_request = |stream: &mut std::net::TcpStream| -> (String, String) {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+            let line = head.lines().next().unwrap_or("").to_string();
+            let content_len = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body =
+                String::from_utf8_lossy(&buf[header_end..header_end + content_len]).into_owned();
+            (line, body)
+        };
+        let reply = |stream: &mut std::net::TcpStream, status: &str, body: &str| {
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+        let server = thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                seen_srv.lock().unwrap().push(req);
+                match i {
+                    0 => reply(
+                        &mut stream,
+                        "200 OK",
+                        r#"[
+                            {"path":"/dl/01.mkv","relativePath":"Три нації - 01 [1080p].mkv","folderName":"pack","quality":{"quality":{"id":15,"name":"WEBRip-1080p"}},"languages":[{"id":23,"name":"Ukrainian"}]},
+                            {"path":"/dl/02.mkv","relativePath":"Три нації - 02 [1080p].mkv","folderName":"pack","quality":{"quality":{"id":15,"name":"WEBRip-1080p"}},"languages":[{"id":23,"name":"Ukrainian"}]}
+                        ]"#,
+                    ),
+                    1 => reply(
+                        &mut stream,
+                        "200 OK",
+                        r#"[
+                            {"id":101,"seasonNumber":1,"episodeNumber":1,"hasFile":false},
+                            {"id":102,"seasonNumber":1,"episodeNumber":2,"hasFile":false}
+                        ]"#,
+                    ),
+                    _ => reply(&mut stream, "200 OK", "{}"),
+                }
+            }
+        });
+
+        let client = Client::new(Kind::Sonarr, &format!("http://{addr}"), "secret");
+        let outcome = client
+            .try_auto_manual_import("DL-ABC", 7, 1, false)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(outcome, AutoImportOutcome::Triggered(2));
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].0.starts_with(
+            "GET /api/v3/manualimport?downloadId=DL-ABC&filterExistingFiles=false&seriesId=7 "
+        ));
+        assert!(seen[1].0.starts_with("GET /api/v3/episode?seriesId=7 "));
+        assert!(seen[2].0.starts_with("POST /api/v3/command "));
+        let payload: Value = serde_json::from_str(&seen[2].1).unwrap();
+        assert_eq!(payload["name"], "ManualImport");
+        assert_eq!(payload["importMode"], "auto");
+        assert_eq!(payload["files"].as_array().unwrap().len(), 2);
+        assert_eq!(payload["files"][0]["episodeIds"], json!([101]));
+        assert_eq!(payload["files"][1]["episodeIds"], json!([102]));
+    }
+}

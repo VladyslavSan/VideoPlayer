@@ -280,22 +280,29 @@ impl Releases {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let old = match source.replaces {
-                        true => client.files(source.target)?,
-                        false => Vec::new(),
+                    let (old, prior_downloads) = match source.replaces {
+                        true => (
+                            client.files(source.target)?,
+                            client
+                                .downloads_of(source.target)
+                                .ok()
+                                .map(|ds| ds.into_iter().map(|d| d.id).collect()),
+                        ),
+                        false => (Vec::new(), None),
                     };
                     let outcome = client.grab_for(source.target, &sent)?;
-                    anyhow::Ok((old, outcome))
+                    anyhow::Ok((old, prior_downloads, outcome))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 let mut sent_old = None;
+                let mut prior = None;
                 if let Some(panel) = this.state_mut().panels.get_mut(&key)
                     && panel.opened == opened
                 {
                     panel.grabbing = None;
                     match result {
-                        Ok((old, GrabOutcome::Sent { guid: sent_guid, refreshed })) => {
+                        Ok((old, prior_downloads, GrabOutcome::Sent { guid: sent_guid, refreshed })) => {
                             if let Some(fresh) = refreshed {
                                 if panel
                                     .indexer
@@ -308,8 +315,9 @@ impl Releases {
                             }
                             panel.grabbed.push(sent_guid);
                             sent_old = Some(old);
+                            prior = prior_downloads;
                         }
-                        Ok((_, GrabOutcome::Gone { refreshed })) => {
+                        Ok((_, _, GrabOutcome::Gone { refreshed })) => {
                             if panel
                                 .indexer
                                 .as_deref()
@@ -332,8 +340,9 @@ impl Releases {
                             panel.error = Some(format!("{app} couldn't send it: {e:#}").into());
                         }
                     }
-                } else if let Ok((old, GrabOutcome::Sent { .. })) = result {
+                } else if let Ok((old, prior_downloads, GrabOutcome::Sent { .. })) = result {
                     sent_old = Some(old);
+                    prior = prior_downloads;
                 }
                 if let Some(old) = sent_old {
                     eprintln!("[releases] {}: sent a chosen release", source.title);
@@ -347,6 +356,8 @@ impl Releases {
                             sent: crate::library::now(),
                             seen: false,
                             swapped: None,
+                            prior_downloads: prior,
+                            manual_import_attempted: false,
                         };
                         this.replacements
                             .update(cx, |replacements, cx| replacements.start(replacement, cx));
