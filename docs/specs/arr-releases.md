@@ -9,10 +9,19 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
   - `POST /api/v3/release/push` runs the automatic decision engine and has **no override flag**. Releases rejected for custom format score, cutoff, or monitoring rules are dropped instead of downloaded.
   - `POST /api/v3/release` (`{ "guid": ..., "indexerId": ... }`) is the only API that force-grabs a rejected release, matching the interactive search UI.
 - `GET /api/v3/release` only keeps results in a temporary **in-memory cache** inside Sonarr/Radarr. If the user waits too long before clicking **Download**, `POST /api/v3/release` returns HTTP `404`.
-- `POST /api/v3/release` also returns HTTP `404` for non-cache failures such as episode parse/mapping errors (e.g. `"Unable to parse episodes in the release"`).
+- `POST /api/v3/release` also returns HTTP `404` when Sonarr/Radarr cannot parse or map the release automatically:
+  - Sonarr: `"Unable to parse episodes in the release, will need to be manually provided"` or `"Unable to find matching series and episodes, will need to be manually provided"`.
+  - Radarr: `"Unable to find matching movie, will need to be manually provided"`.
+  - Both upstream `ReleaseController.DownloadRelease` handlers accept a retry with `"shouldOverride": true` plus explicit target fields:
+    - Sonarr requires non-null `seriesId`, non-empty `episodeIds`, `quality`, and `languages`.
+    - Radarr requires non-null `movieId`, `quality`, and `languages`.
 
 ### Our behavior
 - `Client::grab_for(target, release)` (`src/arr/mod.rs`) performs one initial `POST /api/v3/release`.
+- On a manual-override `404` (`is_manual_override_404`, matching `"will need to be manually provided"`), VideoPlayer transparently:
+  1. Fetches the season's episode IDs via `GET /api/v3/episode?seriesId=<id>` (Sonarr) — filtering strictly to `season_number == season` — or uses `movieId` (Radarr).
+  2. Builds the override payload via `override_grab_body` (`shouldOverride: true`, target ID(s), and the release's `quality` and `languages`).
+  3. Logs the override retry to `app.log` and retries `POST /api/v3/release` once.
 - On a stale-cache `404` (`is_stale_release_404`), VideoPlayer transparently:
   1. Logs the cache-expiration retry to `app.log`.
   2. Re-runs `GET /api/v3/release` once for `target` to repopulate Sonarr/Radarr's cache.
@@ -20,16 +29,17 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
      1. Exact `(indexer_id, guid)` match.
      2. Unique `(indexer_id, page())` match (when `infoUrl` is an `http://` or `https://` URL) to tolerate rotated GUIDs from expiring tokens.
      3. Unique `(indexer_id, title, size)` match (only when `size > 0`).
-  4. Retries `POST /api/v3/release` **at most once** with the matched release's current `guid`.
+  4. Retries `POST /api/v3/release` **at most once** with the matched release's current `guid` — and if that retried grab responds with a manual-override `404`, chains into the `shouldOverride: true` retry above.
 - `Releases::grab` (`src/shell/releases/mod.rs`) updates the open release list with the refreshed results on both `GrabOutcome::Sent { refreshed: Some(..), .. }` and `GrabOutcome::Gone { refreshed }`:
   - Clears `panel.indexer` if the previously selected indexer no longer appears in the refreshed list.
   - Marks the actually accepted `guid` as `Sent ✓`, starts replacement tracking (if `replaces`), and emits `Sent { key }` only when the grab succeeded.
   - Shows `"That release is no longer offered by the indexer; the list has been refreshed."` on `GrabOutcome::Gone`.
 
 ### Edge cases
-- **Fail fast on non-cache `404`s:** `is_stale_release_404` returns `true` only for empty `404` bodies, `{"message":"NotFound"}`/`"Not Found"`, ProblemDetails `{"title":"Not Found","status":404}`, or messages mentioning `"cache"`, `"not found"`, `"could not be found"`, or `"couldn't be found"`. Explicit parse/mapping errors like `"Unable to parse episodes in the release"` skip re-searching and surface immediately.
+- **Missing override metadata:** If `release.quality` is `None` or a Sonarr season has no episodes, `override_grab_body` returns `None` and VideoPlayer surfaces Sonarr/Radarr's original error message instead of sending an invalid override request.
+- **Fail fast on other `404`s:** `404`s that are neither manual-override nor stale-cache (e.g. `"Indexer disabled"`) skip both re-searching and override retries and surface immediately.
 - **No guessing on ambiguity:** If neither exact `(indexer_id, guid)` nor a *unique* fallback match exists, `find_matching_release` returns `None` and reports `GrabOutcome::Gone` rather than grabbing the wrong torrent.
-- **Single retry limit:** Even if the second `POST /api/v3/release` fails, VideoPlayer does not loop.
+- **Single retry limit:** Even if a refreshed `POST /api/v3/release` still returns a stale-cache `404` (or the override retry fails), VideoPlayer does not loop.
 
 ## 2. API Error Reporting & Logging
 
@@ -69,6 +79,7 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
 - `src/arr/mod.rs`:
   - `tests::formats_api_errors_without_blaming_the_address`
   - `tests::distinguishes_stale_cache_404_from_other_errors`
+  - `tests::detects_manual_override_404_and_builds_override_body`
   - `tests::matches_refreshed_release_safely`
   - `tests::grab_for_recovers_from_stale_cache_and_fails_fast_on_parse_error`
 - `src/shell/preferences.rs`:

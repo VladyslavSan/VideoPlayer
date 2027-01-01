@@ -236,6 +236,13 @@ impl Release {
     }
 }
 
+/// Outcome of a single `POST /api/v3/release` attempt before recovery.
+enum GrabAttempt {
+    Sent,
+    StaleCache,
+    NeedsOverride(String),
+}
+
 /// Result of sending a release, including fresh search results when
 /// Sonarr/Radarr's search cache had expired and we re-searched to retry.
 #[derive(Debug)]
@@ -522,21 +529,24 @@ impl Client {
         Ok(searchable.map(|i| i.name).collect())
     }
 
-    /// Sends a release to the download client, like the download button in
-    /// Sonarr's interactive search.
-    pub fn grab(&self, release: &Release) -> Result<()> {
-        let body = json!({ "guid": release.guid, "indexerId": release.indexer_id });
-        let _: Value = self.patient().request("POST", "/release", Some(&body))?;
-        Ok(())
-    }
-
-    /// Sends a release once, distinguishing an expired search-cache 404 from
-    /// every other failure.
-    fn grab_once(&self, release: &Release) -> Result<Option<(u16, String)>> {
+    /// Sends a release once, distinguishing an expired search-cache 404 and
+    /// a missing-target override 404 from every other failure.
+    fn grab_once(&self, release: &Release) -> Result<GrabAttempt> {
         let body = json!({ "guid": release.guid, "indexerId": release.indexer_id });
         match self.patient().send_raw("POST", "/release", Some(&body))? {
-            Ok(_) => Ok(None),
-            Err((code, detail)) if is_stale_release_404(code, &detail) => Ok(Some((code, detail))),
+            Ok(_) => Ok(GrabAttempt::Sent),
+            Err((code, detail)) if is_manual_override_404(code, &detail) => {
+                Ok(GrabAttempt::NeedsOverride(api_error(
+                    self.kind.name(),
+                    &self.base,
+                    "/release",
+                    code,
+                    &detail,
+                )))
+            }
+            Err((code, detail)) if is_stale_release_404(code, &detail) => {
+                Ok(GrabAttempt::StaleCache)
+            }
             Err((code, detail)) => {
                 bail!(
                     "{}",
@@ -546,15 +556,58 @@ impl Client {
         }
     }
 
-    /// Sends a release to the download client. If Sonarr/Radarr's search
-    /// cache expired (HTTP 404), re-runs the interactive search once behind
-    /// the scenes, matches the release, and retries the grab.
+    /// Retries a release grab with explicit `shouldOverride: true` target
+    /// metadata (required by Sonarr/Radarr when their parser couldn't identify
+    /// the series, season episodes, or movie).
+    fn grab_with_override(
+        &self,
+        target: Target,
+        release: &Release,
+        fallback_err: String,
+    ) -> Result<()> {
+        let episode_ids: Vec<i64> = match target {
+            Target::Season { series, season } => self
+                .episodes(series)?
+                .into_iter()
+                .filter(|e| e.season_number == season)
+                .map(|e| e.id)
+                .collect(),
+            Target::Movie { .. } => Vec::new(),
+        };
+        let Some(body) = override_grab_body(target, release, &episode_ids) else {
+            bail!("{fallback_err}");
+        };
+        eprintln!(
+            "[{}] release couldn't be parsed automatically; retrying with target override for {}",
+            self.kind.name().to_lowercase(),
+            release.title
+        );
+        let _: Value = self.patient().request("POST", "/release", Some(&body))?;
+        Ok(())
+    }
+
+    /// Sends a release to the download client. Handles two Sonarr/Radarr
+    /// quirks transparently:
+    /// - If the search cache expired (HTTP 404), re-runs the interactive
+    ///   search once behind the scenes, matches the release, and retries.
+    /// - If the parser couldn't identify the target episodes or movie, retries
+    ///   once with `shouldOverride: true` and the explicit target metadata.
     pub fn grab_for(&self, target: Target, release: &Release) -> Result<GrabOutcome> {
-        if self.grab_once(release)?.is_none() {
-            return Ok(GrabOutcome::Sent {
-                guid: release.guid.clone(),
-                refreshed: None,
-            });
+        match self.grab_once(release)? {
+            GrabAttempt::Sent => {
+                return Ok(GrabOutcome::Sent {
+                    guid: release.guid.clone(),
+                    refreshed: None,
+                });
+            }
+            GrabAttempt::NeedsOverride(msg) => {
+                self.grab_with_override(target, release, msg)?;
+                return Ok(GrabOutcome::Sent {
+                    guid: release.guid.clone(),
+                    refreshed: None,
+                });
+            }
+            GrabAttempt::StaleCache => {}
         }
         eprintln!(
             "[{}] release expired from search cache; re-searching to retry {}",
@@ -566,11 +619,25 @@ impl Client {
             return Ok(GrabOutcome::Gone { refreshed: fresh });
         };
         let guid = matched.guid.clone();
-        self.grab(matched)?;
-        Ok(GrabOutcome::Sent {
-            guid,
-            refreshed: Some(fresh),
-        })
+        match self.grab_once(matched)? {
+            GrabAttempt::Sent => Ok(GrabOutcome::Sent {
+                guid,
+                refreshed: Some(fresh),
+            }),
+            GrabAttempt::NeedsOverride(msg) => {
+                self.grab_with_override(target, matched, msg)?;
+                Ok(GrabOutcome::Sent {
+                    guid,
+                    refreshed: Some(fresh),
+                })
+            }
+            GrabAttempt::StaleCache => {
+                bail!(
+                    "{}",
+                    api_error(self.kind.name(), &self.base, "/release", 404, "")
+                )
+            }
+        }
     }
 
     /// The show's downloads in progress.
@@ -784,6 +851,48 @@ fn error_message(body: &str) -> Option<String> {
     })?;
     let trimmed = message.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// True when a `POST /release` HTTP 404 means Sonarr/Radarr couldn't parse
+/// or map the target and accepts a retry with `shouldOverride: true`.
+fn is_manual_override_404(code: u16, body: &str) -> bool {
+    if code != 404 {
+        return false;
+    }
+    error_message(body).is_some_and(|msg| {
+        msg.to_ascii_lowercase()
+            .contains("will need to be manually provided")
+    })
+}
+
+/// Builds the `POST /api/v3/release` override payload required by Sonarr and
+/// Radarr's `ReleaseController.DownloadRelease` when `shouldOverride` is true.
+fn override_grab_body(target: Target, release: &Release, episode_ids: &[i64]) -> Option<Value> {
+    let quality = release.quality.as_ref()?;
+    match target {
+        Target::Season { series, .. } => {
+            if episode_ids.is_empty() {
+                return None;
+            }
+            Some(json!({
+                "guid": release.guid,
+                "indexerId": release.indexer_id,
+                "shouldOverride": true,
+                "seriesId": series,
+                "episodeIds": episode_ids,
+                "quality": quality,
+                "languages": release.languages,
+            }))
+        }
+        Target::Movie { movie } => Some(json!({
+            "guid": release.guid,
+            "indexerId": release.indexer_id,
+            "shouldOverride": true,
+            "movieId": movie,
+            "quality": quality,
+            "languages": release.languages,
+        })),
+    }
 }
 
 /// True when a `POST /release` HTTP 404 looks like Sonarr/Radarr's search
@@ -1031,6 +1140,79 @@ mod tests {
     }
 
     #[test]
+    fn detects_manual_override_404_and_builds_override_body() {
+        assert!(is_manual_override_404(
+            404,
+            r#"{"message":"Unable to parse episodes in the release, will need to be manually provided"}"#
+        ));
+        assert!(is_manual_override_404(
+            404,
+            r#"{"message":"Unable to find matching series and episodes, will need to be manually provided"}"#
+        ));
+        assert!(is_manual_override_404(
+            404,
+            r#"{"message":"Unable to find matching movie, will need to be manually provided"}"#
+        ));
+        assert!(!is_manual_override_404(404, ""));
+        assert!(!is_manual_override_404(
+            404,
+            r#"{"message":"Indexer disabled"}"#
+        ));
+        assert!(!is_manual_override_404(
+            500,
+            r#"{"message":"will need to be manually provided"}"#
+        ));
+
+        let with_quality: Release = serde_json::from_value(json!({
+            "guid": "g1",
+            "indexerId": 5,
+            "title": "Nippon.Sangoku.S1",
+            "quality": {"quality": {"id": 8, "name": "WEBDL-480p"}},
+            "languages": [{"id": 1, "name": "Unknown"}],
+        }))
+        .unwrap();
+        let no_quality: Release = serde_json::from_value(json!({
+            "guid": "g2",
+            "indexerId": 5,
+            "title": "No.Quality",
+        }))
+        .unwrap();
+
+        let season_target = Target::Season {
+            series: 7,
+            season: 1,
+        };
+        assert_eq!(
+            override_grab_body(season_target, &with_quality, &[101, 102]).unwrap(),
+            json!({
+                "guid": "g1",
+                "indexerId": 5,
+                "shouldOverride": true,
+                "seriesId": 7,
+                "episodeIds": [101, 102],
+                "quality": {"quality": {"id": 8, "name": "WEBDL-480p"}},
+                "languages": [{"id": 1, "name": "Unknown"}],
+            })
+        );
+        assert!(override_grab_body(season_target, &with_quality, &[]).is_none());
+        assert!(override_grab_body(season_target, &no_quality, &[101]).is_none());
+
+        let movie_target = Target::Movie { movie: 42 };
+        assert_eq!(
+            override_grab_body(movie_target, &with_quality, &[]).unwrap(),
+            json!({
+                "guid": "g1",
+                "indexerId": 5,
+                "shouldOverride": true,
+                "movieId": 42,
+                "quality": {"quality": {"id": 8, "name": "WEBDL-480p"}},
+                "languages": [{"id": 1, "name": "Unknown"}],
+            })
+        );
+        assert!(override_grab_body(movie_target, &no_quality, &[]).is_none());
+    }
+
+    #[test]
     fn matches_refreshed_release_safely() {
         let make = |guid: &str, indexer_id: i64, title: &str, size: u64, info_url: Option<&str>| {
             serde_json::from_value::<Release>(json!({
@@ -1152,6 +1334,8 @@ mod tests {
                 "title": "Show.S01.1080p",
                 "size": 5000,
                 "infoUrl": "https://toloka.to/t42",
+                "quality": {"quality": {"id": 8, "name": "WEBDL-480p"}},
+                "languages": [{"id": 1, "name": "Unknown"}],
             }))
             .unwrap()
         };
@@ -1206,7 +1390,64 @@ mod tests {
             json!({ "guid": "new-guid", "indexerId": 5 })
         );
 
-        // Case 2: non-cache 404 fails immediately without calling GET /api/v3/release.
+        // Case 2: unparsed release 404 retries with shouldOverride using season episodes.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_srv = seen.clone();
+        let server = thread::spawn(move || {
+            for i in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let req = read_request(&mut stream);
+                seen_srv.lock().unwrap().push(req);
+                match i {
+                    0 => reply(
+                        &mut stream,
+                        "404 Not Found",
+                        r#"{"message":"Unable to parse episodes in the release, will need to be manually provided"}"#,
+                    ),
+                    1 => reply(
+                        &mut stream,
+                        "200 OK",
+                        r#"[
+                            {"id": 101, "seasonNumber": 1, "episodeNumber": 1, "hasFile": false},
+                            {"id": 102, "seasonNumber": 1, "episodeNumber": 2, "hasFile": false},
+                            {"id": 201, "seasonNumber": 2, "episodeNumber": 1, "hasFile": false}
+                        ]"#,
+                    ),
+                    _ => reply(&mut stream, "200 OK", "{}"),
+                }
+            }
+        });
+        let client = Client::new(Kind::Sonarr, &format!("http://{addr}"), "secret");
+        let outcome = client.grab_for(target, &make_release("old-guid")).unwrap();
+        server.join().unwrap();
+        match outcome {
+            GrabOutcome::Sent { guid, refreshed } => {
+                assert_eq!(guid, "old-guid");
+                assert!(refreshed.is_none());
+            }
+            GrabOutcome::Gone { .. } => panic!("expected Sent via override"),
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].0.starts_with("POST /api/v3/release "));
+        assert!(seen[1].0.starts_with("GET /api/v3/episode?seriesId=7 "));
+        assert!(seen[2].0.starts_with("POST /api/v3/release "));
+        assert_eq!(
+            serde_json::from_str::<Value>(&seen[2].1).unwrap(),
+            json!({
+                "guid": "old-guid",
+                "indexerId": 5,
+                "shouldOverride": true,
+                "seriesId": 7,
+                "episodeIds": [101, 102],
+                "quality": {"quality": {"id": 8, "name": "WEBDL-480p"}},
+                "languages": [{"id": 1, "name": "Unknown"}],
+            })
+        );
+
+        // Case 3: arbitrary non-cache, non-override 404 fails immediately without extra calls.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -1216,7 +1457,7 @@ mod tests {
             reply(
                 &mut stream,
                 "404 Not Found",
-                r#"{"message":"Unable to parse episodes in the release"}"#,
+                r#"{"message":"Indexer disabled"}"#,
             );
         });
         let client = Client::new(Kind::Sonarr, &format!("http://{addr}"), "secret");
@@ -1224,6 +1465,6 @@ mod tests {
             .grab_for(target, &make_release("old-guid"))
             .unwrap_err();
         server.join().unwrap();
-        assert_eq!(err.to_string(), "Unable to parse episodes in the release");
+        assert_eq!(err.to_string(), "Indexer disabled");
     }
 }
