@@ -16,7 +16,7 @@ mod messages;
 mod mouse;
 mod panels;
 mod playing;
-mod previews;
+pub mod previews;
 mod reporting;
 mod seek_bar;
 mod segments;

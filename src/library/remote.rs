@@ -17,6 +17,8 @@ use crate::secrets;
 /// Fetching the servers' libraries and artwork, as far as it has come.
 #[derive(Debug, Default)]
 pub(super) struct Fetching {
+    /// Whether the on-disk library cache is being read during startup.
+    pub(super) loading_cache: bool,
     /// The servers whose library is being fetched.
     pub(super) loading: HashSet<i64>,
     /// Servers that changed during their fetch: fetched again after it.
@@ -223,6 +225,7 @@ impl Library {
         if targets.is_empty() {
             return;
         }
+        self.fetching.loading_cache = true;
         let thumbs = self.profile.paths.thumbs.clone();
         cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -249,22 +252,16 @@ impl Library {
                     per_server
                 })
                 .await;
-            if loaded.is_empty() {
-                return;
-            }
             this.update(cx, |this, cx| {
-                let mut changed = false;
+                this.fetching.loading_cache = false;
                 for (server_id, items) in loaded {
                     if this.catalog.server(server_id).is_some()
                         && !this.catalog.has_items_of(server_id)
                     {
                         this.catalog_mut(cx).remote.extend(items);
-                        changed = true;
                     }
                 }
-                if changed {
-                    cx.notify();
-                }
+                cx.notify();
             })
             .ok();
         })

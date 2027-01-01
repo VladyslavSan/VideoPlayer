@@ -358,6 +358,7 @@ impl Releases {
                             swapped: None,
                             prior_downloads: prior,
                             manual_import_attempted: false,
+                            matched_download: None,
                         };
                         this.replacements
                             .update(cx, |replacements, cx| replacements.start(replacement, cx));

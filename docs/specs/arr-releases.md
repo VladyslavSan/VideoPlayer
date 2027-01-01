@@ -19,7 +19,10 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
 ### Our behavior
 - `Client::grab_for(target, release)` (`src/arr/mod.rs`) performs one initial `POST /api/v3/release`.
 - On a manual-override `404` (`is_manual_override_404`, matching `"will need to be manually provided"`), VideoPlayer transparently:
-  1. Fetches the season's episode IDs via `GET /api/v3/episode?seriesId=<id>` (Sonarr) — filtering strictly to `season_number == season` — or uses `movieId` (Radarr).
+  1. Fetches the season's episode IDs via `GET /api/v3/episode?seriesId=<id>` (Sonarr) — or uses `movieId` (Radarr). For Sonarr seasons, `override_season_episode_ids` sends:
+     - Only the explicitly parsed episode ID(s) when `release.title` carries explicit markers (e.g. `S01E02`, `Серія 02`).
+     - All episode IDs in `season` **only** when `release.full_season` is `true` or the title explicitly marks a season pack (`(S1)`, `S01`, `Season 1`, `Сезон 1`, `complete`, `season pack`, `full season`, or an explicit range like `01-12`).
+     - Empty (failing with Sonarr's original error) for wrong-season titles or ambiguous non-pack releases so a single episode is never grabbed as a whole season.
   2. Builds the override payload via `override_grab_body` (`shouldOverride: true`, target ID(s), and the release's `quality` and `languages`).
   3. Logs the override retry to `app.log` and retries `POST /api/v3/release` once.
 - On a stale-cache `404` (`is_stale_release_404`), VideoPlayer transparently:
@@ -82,6 +85,7 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
   - `tests::detects_manual_override_404_and_builds_override_body`
   - `tests::matches_refreshed_release_safely`
   - `tests::grab_for_recovers_from_stale_cache_and_fails_fast_on_parse_error`
+  - `tests::override_season_episode_ids_guards_single_episodes`
 - `src/shell/preferences.rs`:
   - `tests::nothing_saved_gives_the_defaults`
   - `tests::add_search_preference_is_remembered`

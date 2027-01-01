@@ -71,7 +71,7 @@
 Grab the latest build from [Releases](../../releases):
 
 - **Windows (x64):** unzip anywhere and run `video-player.exe` (keep `libmpv-2.dll` next to it).
-- **macOS (Apple Silicon & Intel, macOS 11+):** unzip and move **Video Player** to Applications. The app isn't notarized by Apple, so on first launch right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Video Player.app"`).
+- **macOS (Apple Silicon, macOS 11+):** unzip and move **Video Player** to Applications. The app isn't notarized by Apple, so on first launch right-click it and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Video Player.app"`).
 
 ### Install from source (Windows)
 
@@ -204,7 +204,7 @@ Running the workflow manually (**Actions → Release → Run workflow**) builds 
 
 <br />
 
-- **Windows libmpv:** official LGPLv3 build from [mpv v0.42.0](https://github.com/mpv-player/mpv/releases/tag/v0.42.0), built with FFmpeg from [BtbN's FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds). `LICENSE.LGPL` ships next to `libmpv-2.dll`.
-- **macOS libmpv:** universal LGPL-2.1-or-later build from [VladyslavSan/mpv](https://github.com/VladyslavSan/mpv) (branch `videoplayer/0.42`, release `vp-v0.42.0-1`), with source attached to that release.
+- **Windows libmpv (x64):** self-hosted LGPL-2.1-or-later build from [VladyslavSan/mpv](https://github.com/VladyslavSan/mpv) (branch `videoplayer/0.42`, release `vp-v0.42.0-3`). `LICENSE.LGPL` ships next to `libmpv-2.dll`, and source is attached to that release.
+- **macOS libmpv (Apple Silicon, `arm64`):** self-hosted LGPL-2.1-or-later build from [VladyslavSan/mpv](https://github.com/VladyslavSan/mpv) (branch `videoplayer/0.42`, release `vp-v0.42.0-3`), with source attached to that release.
 
 </details>

@@ -414,15 +414,17 @@ impl Library {
                         db.set_watched_many(&local_ids, watched)
                     })
                     .await;
-                if let Err(e) = result {
-                    this.update(cx, |this, cx| {
+                this.update(cx, |this, cx| {
+                    if let Err(e) = result {
                         this.error =
                             Some(format!("Couldn't update local watched state: {e}").into());
-                        this.reload(cx);
-                        cx.notify();
-                    })
-                    .ok();
-                }
+                    }
+                    // Reload on success too so a concurrent folder scan cannot
+                    // overwrite the in-memory watched mark until the next load.
+                    this.reload(cx);
+                    cx.notify();
+                })
+                .ok();
             })
             .detach();
         }

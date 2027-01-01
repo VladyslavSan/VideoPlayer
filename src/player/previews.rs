@@ -59,6 +59,32 @@ fn slot_path(dir: &Path, slot: u32) -> PathBuf {
     dir.join(format!("{slot}.jpg"))
 }
 
+/// Removes leftover preview folders from previous app runs (anything not
+/// belonging to this process id).
+pub fn cleanup_stale(dir: &Path) {
+    cleanup_stale_except(dir, std::process::id());
+}
+
+fn cleanup_stale_except(dir: &Path, keep_pid: u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let keep_prefix = format!("s-{keep_pid}-");
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&keep_prefix) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            let _ = fs::remove_dir_all(path);
+        } else {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 impl Previews {
     /// Starts the hidden player for `source` (with `http_header` on its
     /// requests). Each session writes into its own subdirectory under `dir`
@@ -283,5 +309,23 @@ mod tests {
         drop(first);
         std::thread::sleep(Duration::from_millis(50));
         assert!(keep.exists(), "dropping old session wiped new session dir");
+    }
+
+    #[test]
+    fn cleanup_stale_removes_other_pids_and_keeps_current() {
+        let parent = tempfile::tempdir().unwrap();
+        let stale = parent.path().join("s-111-0");
+        let current = parent.path().join("s-222-0");
+        fs::create_dir_all(&stale).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(stale.join("0.jpg"), b"old").unwrap();
+        fs::write(current.join("0.jpg"), b"new").unwrap();
+        fs::write(parent.path().join("orphan.jpg"), b"old").unwrap();
+
+        cleanup_stale_except(parent.path(), 222);
+
+        assert!(!stale.exists());
+        assert!(!parent.path().join("orphan.jpg").exists());
+        assert!(current.join("0.jpg").exists());
     }
 }

@@ -34,17 +34,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_FIRST: Duration = Duration::from_secs(2);
 /// Kept short, so a server that's back is noticed soon.
 const RETRY_MAX: Duration = Duration::from_secs(15);
+/// Stop retrying live updates only after this many consecutive 401/403
+/// responses so a single transient auth error does not kill updates.
+const AUTH_FAILURES_BEFORE_STOP: u32 = 3;
 
 #[derive(Debug)]
 struct AuthRejected(u16);
 
 impl std::fmt::Display for AuthRejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "server rejected authentication (HTTP {}); stopping live updates",
-            self.0
-        )
+        write!(f, "server rejected authentication (HTTP {})", self.0)
     }
 }
 
@@ -52,6 +51,10 @@ impl std::error::Error for AuthRejected {}
 
 fn is_auth_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<AuthRejected>().is_some()
+}
+
+fn should_stop_on_auth(consecutive_auth_failures: u32) -> bool {
+    consecutive_auth_failures >= AUTH_FAILURES_BEFORE_STOP
 }
 
 fn is_liveness_expired(last_received: Instant, now: Instant) -> bool {
@@ -113,6 +116,7 @@ fn run(url: &str, auth: &str, stop: &AtomicBool, sender: &UnboundedSender<Change
     // missed (the app may even have started while the server was away).
     let mut missed = false;
     let mut last_error = String::new();
+    let mut auth_failures = 0u32;
     while !stopped() {
         let mut connected = false;
         let result = listen(url, auth, &stopped, missed, |change| {
@@ -128,7 +132,18 @@ fn run(url: &str, auth: &str, stop: &AtomicBool, sender: &UnboundedSender<Change
                     last_error = message;
                 }
                 if is_auth_error(&e) {
-                    return;
+                    if connected {
+                        auth_failures = 0;
+                    }
+                    auth_failures = auth_failures.saturating_add(1);
+                    if should_stop_on_auth(auth_failures) {
+                        eprintln!(
+                            "[jellyfin] live updates: stopping after {auth_failures} consecutive auth rejections"
+                        );
+                        return;
+                    }
+                } else {
+                    auth_failures = 0;
                 }
             }
         }
@@ -351,6 +366,9 @@ mod tests {
         assert!(is_auth_error(&anyhow!(AuthRejected(401))));
         assert!(is_auth_error(&anyhow!(AuthRejected(403))));
         assert!(!is_auth_error(&anyhow!("connection reset")));
+        assert!(!should_stop_on_auth(1));
+        assert!(!should_stop_on_auth(2));
+        assert!(should_stop_on_auth(3));
 
         let start = Instant::now();
         assert!(!is_liveness_expired(start, start + Duration::from_secs(89)));

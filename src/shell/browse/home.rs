@@ -305,9 +305,17 @@ impl Pages {
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
-        let message = if self.library.read(cx).is_loading() {
-            "Loading your library…"
-        } else if !self.catalog.has_sources() {
+        if self.library.read(cx).is_loading() {
+            let note = div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .pt(px(160.0))
+                .text_color(rgb(MUTED))
+                .child("Loading your library…");
+            return self.motion.waiting("library-loading", note);
+        }
+        let message = if !self.catalog.has_sources() {
             "Connect a Jellyfin server or add a folder with movies or TV shows."
         } else {
             "No videos found yet."

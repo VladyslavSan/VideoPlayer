@@ -20,6 +20,7 @@ use super::releases::note;
 use crate::arr::connections::{Connections, Id};
 use crate::arr::{
     AutoImportOutcome, Client, Download, DownloadState, ReplaceStep, Replacement, Target,
+    refused_as_no_better,
 };
 use crate::library::Db;
 use crate::motion::APPEAR;
@@ -206,6 +207,9 @@ impl Replacements {
         let replacement = &mut self.list[index];
         if !downloads.is_empty() {
             replacement.seen = true;
+            if replacement.matched_download.is_none() && downloads.len() == 1 {
+                replacement.matched_download = Some(downloads[0].id.clone());
+            }
         }
         if manual_import_tried {
             replacement.manual_import_attempted = true;
@@ -358,47 +362,96 @@ fn advance(
         client.import_finished()?;
     } else if let Target::Season { series, season } = replacement.target
         && !replacement.manual_import_attempted
-        && let Some(dl_id) = matching
+        && let Some(blocked) = matching
             .iter()
-            .find(|d| d.state == DownloadState::ImportBlocked)
-            .and_then(|d| d.download_id.as_deref())
+            .find(|d| d.state == DownloadState::ImportBlocked && d.download_id.is_some())
+        && let Some(dl_id) = blocked.download_id.as_deref()
     {
         if replacement.swapped.is_some() {
-            // Case A: old files already deleted, yet Sonarr still blocks import.
-            manual_import_tried = true;
-            if let AutoImportOutcome::Triggered(n) =
-                client.try_auto_manual_import(dl_id, series, season, true)?
-            {
-                eprintln!(
-                    "[replacing] {}: triggered ManualImport for {n} episode(s)",
-                    replacement.title
-                );
-                step = ReplaceStep::Wait;
+            // Case A: old files already deleted, yet Sonarr still blocks import
+            // for a reason other than a pure "not an upgrade" refusal.
+            if !refused_as_no_better(blocked) {
+                manual_import_tried = true;
+                match client.try_auto_manual_import(dl_id, series, season, true) {
+                    Ok(AutoImportOutcome::Triggered(n)) => {
+                        eprintln!(
+                            "[replacing] {}: triggered ManualImport for {n} episode(s)",
+                            replacement.title
+                        );
+                        step = ReplaceStep::Wait;
+                    }
+                    Ok(AutoImportOutcome::Skipped) => {}
+                    Err(e) => {
+                        eprintln!(
+                            "[replacing] {}: ManualImport failed: {e:#}",
+                            replacement.title
+                        );
+                    }
+                }
             }
         } else if matches!(step, ReplaceStep::Stuck(_)) {
             // Case B: mixed refusal (e.g. "not an upgrade" + unparsed file).
-            // Only delete old files if a safe 1-to-1 import plan exists first.
-            if let Some(plan) = client.plan_auto_manual_import(dl_id, series, season, true)? {
-                let old_here: Vec<i64> = replacement
-                    .old_files
-                    .iter()
-                    .copied()
-                    .filter(|id| files.contains(id))
-                    .collect();
-                for id in &old_here {
-                    client.delete_file(replacement.target, *id)?;
+            // Only delete old files if a safe, full-coverage 1-to-1 import plan exists first.
+            let old_here: Vec<i64> = replacement
+                .old_files
+                .iter()
+                .copied()
+                .filter(|id| files.contains(id))
+                .collect();
+            manual_import_tried = true;
+            match client.plan_replacement_manual_import(dl_id, series, season, &old_here) {
+                Ok(Some(plan)) => {
+                    let mut deleted = Vec::with_capacity(old_here.len());
+                    let mut delete_err = None;
+                    for &id in &old_here {
+                        if let Err(e) = client.delete_file(replacement.target, id) {
+                            eprintln!(
+                                "[replacing] {}: failed deleting old file {id}: {e:#}",
+                                replacement.title
+                            );
+                            delete_err = Some((id, e));
+                            break;
+                        }
+                        deleted.push(id);
+                    }
+                    if let Some((id, e)) = delete_err {
+                        if !deleted.is_empty() {
+                            step = ReplaceStep::Stuck(format!(
+                                "Deleted {} old file(s), but failed deleting file {id}: {e:#}",
+                                deleted.len()
+                            ));
+                        }
+                    } else {
+                        match client.run_manual_import(&plan.files) {
+                            Ok(()) => {
+                                eprintln!(
+                                    "[replacing] {}: deleted {} old file(s) and triggered ManualImport for {} episode(s)",
+                                    replacement.title,
+                                    old_here.len(),
+                                    plan.mapped_episodes
+                                );
+                                step = ReplaceStep::Swap(old_here);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[replacing] {}: ManualImport failed after deleting old files: {e:#}",
+                                    replacement.title
+                                );
+                                let _ = client.import_finished();
+                                step = ReplaceStep::Stuck(format!(
+                                    "Deleted old files, but Sonarr ManualImport failed: {e:#}"
+                                ));
+                            }
+                        }
+                    }
                 }
-                eprintln!(
-                    "[replacing] {}: deleted {} old file(s) and triggered ManualImport for {} episode(s)",
-                    replacement.title,
-                    old_here.len(),
-                    plan.mapped_episodes
-                );
-                client.run_manual_import(&plan.files)?;
-                manual_import_tried = true;
-                step = ReplaceStep::Swap(old_here);
-            } else {
-                manual_import_tried = true;
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!(
+                        "[replacing] {}: couldn't plan ManualImport: {e:#}",
+                        replacement.title
+                    );
+                }
             }
         }
     }
@@ -425,5 +478,150 @@ mod tests {
             status(Progress::Importing, true, "Radarr"),
             "Replacing: downloaded; Radarr is putting it in place of yours."
         );
+    }
+
+    fn run_fake_sonarr(
+        manual_import_status: &'static str,
+        manual_import_body: &'static str,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = requests.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut chunk).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]);
+                let line = head.lines().next().unwrap_or("").to_string();
+                let (status, body) = if line.starts_with("GET /api/v3/queue/details") {
+                    (
+                        "200 OK",
+                        r#"[{
+                            "id": 1,
+                            "downloadId": "DL1",
+                            "seriesId": 7,
+                            "series": {"title": "Show"},
+                            "episode": {"seasonNumber": 1, "episodeNumber": 1},
+                            "title": "Show.S01.1080p",
+                            "trackedDownloadState": "importBlocked",
+                            "status": "completed",
+                            "statusMessages": [{"messages": ["Not an upgrade", "No audio"]}],
+                            "size": 100,
+                            "sizeleft": 0
+                        }]"#,
+                    )
+                } else if line.starts_with("GET /api/v3/episodefile") {
+                    (
+                        "200 OK",
+                        r#"[{"id":10,"seasonNumber":1},{"id":11,"seasonNumber":1},{"id":12,"seasonNumber":1}]"#,
+                    )
+                } else if line.starts_with("GET /api/v3/manualimport") {
+                    (manual_import_status, manual_import_body)
+                } else if line.starts_with("GET /api/v3/episode?seriesId=7") {
+                    (
+                        "200 OK",
+                        r#"[
+                            {"id":101,"seasonNumber":1,"episodeNumber":1,"hasFile":true,"episodeFileId":10},
+                            {"id":102,"seasonNumber":1,"episodeNumber":2,"hasFile":true,"episodeFileId":11},
+                            {"id":103,"seasonNumber":1,"episodeNumber":3,"hasFile":true,"episodeFileId":12}
+                        ]"#,
+                    )
+                } else {
+                    ("500 Internal Server Error", r#"{"message":"unexpected"}"#)
+                };
+                seen.lock().unwrap().push(line);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{addr}"), requests, handle)
+    }
+
+    fn season_replacement() -> Replacement {
+        Replacement {
+            server: 1,
+            target: Target::Season {
+                series: 7,
+                season: 1,
+            },
+            title: "Show · Season 1".into(),
+            release: "Show.S01.1080p".into(),
+            old_files: vec![10, 11, 12],
+            sent: 1000,
+            seen: true,
+            swapped: None,
+            prior_downloads: None,
+            manual_import_attempted: false,
+            matched_download: Some("DL1".into()),
+        }
+    }
+
+    #[test]
+    fn bad_or_partial_download_deletes_no_old_files() {
+        let (url, requests, handle) = run_fake_sonarr(
+            "200 OK",
+            r#"[{
+                "path":"/dl/ep1.mkv",
+                "relativePath":"Show.S01E01.mkv",
+                "folderName":"pack",
+                "episodes":[{"id":101,"seasonNumber":1}],
+                "quality":{"quality":{"id":15,"name":"WEBRip-1080p"}},
+                "languages":[{"id":1,"name":"English"}],
+                "rejections":[{"reason":"No audio"}]
+            }]"#,
+        );
+        let client = Client::new(crate::arr::Kind::Sonarr, &url, "secret");
+        let (step, _, tried) = advance(&client, &season_replacement()).unwrap();
+        handle.join().unwrap();
+
+        assert!(matches!(step, ReplaceStep::Stuck(_)));
+        assert!(tried);
+        let seen = requests.lock().unwrap();
+        assert!(
+            !seen.iter().any(|r| r.starts_with("DELETE ")),
+            "must not delete old files for a bad or partial download: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn sonarr_error_marks_manual_import_attempted() {
+        let (url, requests, handle) =
+            run_fake_sonarr("500 Internal Server Error", r#"{"message":"boom"}"#);
+        let client = Client::new(crate::arr::Kind::Sonarr, &url, "secret");
+        let (step, _, tried) = advance(&client, &season_replacement()).unwrap();
+        // Send a dummy connection so the fake server thread exits cleanly if
+        // it waited for the 4th request.
+        let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());
+        handle.join().unwrap();
+
+        assert!(matches!(step, ReplaceStep::Stuck(_)));
+        assert!(tried);
+        let seen = requests.lock().unwrap();
+        assert!(!seen.iter().any(|r| r.starts_with("DELETE ")));
     }
 }

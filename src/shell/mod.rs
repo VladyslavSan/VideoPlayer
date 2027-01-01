@@ -78,6 +78,17 @@ fn remove_old_pictures(old_pictures: PathBuf, cx: &mut App) {
     }
 }
 
+/// Removes leftover seek preview session folders from previous runs.
+fn remove_stale_previews(previews_dir: PathBuf, cx: &mut App) {
+    if previews_dir.exists() {
+        cx.background_executor()
+            .spawn(async move {
+                crate::player::previews::cleanup_stale(&previews_dir);
+            })
+            .detach();
+    }
+}
+
 /// Asks for folders and adds the ones picked to the library.
 fn pick_folders(library: Entity<Library>, cx: &mut App) {
     let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -171,6 +182,7 @@ impl Shell {
         let motion: Rc<Motion> = Rc::default();
         let cards = Rc::new(Cards::new(motion.clone(), poster_light));
         let old_pictures = profile.paths.thumbs.join("arr");
+        let previews_dir = profile.paths.previews();
         let parts = Parts {
             profile,
             models,
@@ -211,6 +223,7 @@ impl Shell {
         }
         shell.library.update(cx, |library, cx| library.start(cx));
         remove_old_pictures(old_pictures, cx);
+        remove_stale_previews(previews_dir, cx);
         if let Some(file) = source {
             let playback = shell.playback.clone();
             playback.update(cx, |playback, cx| playback.play_file(file, window, cx));

@@ -122,6 +122,8 @@ pub struct Episode {
     pub finale_type: Option<String>,
     #[serde(default)]
     pub absolute_episode_number: Option<u32>,
+    #[serde(default)]
+    pub episode_file_id: i64,
 }
 
 /// An indexer set up in Sonarr.
@@ -572,12 +574,10 @@ impl Client {
         fallback_err: String,
     ) -> Result<()> {
         let episode_ids: Vec<i64> = match target {
-            Target::Season { series, season } => self
-                .episodes(series)?
-                .into_iter()
-                .filter(|e| e.season_number == season)
-                .map(|e| e.id)
-                .collect(),
+            Target::Season { series, season } => {
+                let episodes = self.episodes(series)?;
+                override_season_episode_ids(release, season, &episodes)
+            }
             Target::Movie { .. } => Vec::new(),
         };
         let Some(body) = override_grab_body(target, release, &episode_ids) else {
@@ -869,6 +869,120 @@ fn is_manual_override_404(code: u16, body: &str) -> bool {
         msg.to_ascii_lowercase()
             .contains("will need to be manually provided")
     })
+}
+
+/// Chooses explicit episode IDs for a `shouldOverride: true` Sonarr grab:
+/// - Explicit episode markers (e.g. `S01E02`, `Серія 02`) select ONLY those episodes.
+/// - Wrong-season markers (e.g. `S02E01` while grabbing season 1) refuse to override.
+/// - Whole-season IDs are returned ONLY when `release.full_season` is true or
+///   the title clearly indicates a season pack; ambiguous single-episode titles
+///   return empty so Sonarr's original error is surfaced instead.
+fn override_season_episode_ids(release: &Release, season: u32, episodes: &[Episode]) -> Vec<i64> {
+    let season_episodes: Vec<&Episode> = episodes
+        .iter()
+        .filter(|e| e.season_number == season)
+        .collect();
+    if season_episodes.is_empty() {
+        return Vec::new();
+    }
+    let stem = manual_import::cleaned_stem(&release.title);
+    match manual_import::parse_explicit_episodes(&stem, season) {
+        manual_import::ExplicitParse::WrongSeason => return Vec::new(),
+        manual_import::ExplicitParse::Matched(nums) => {
+            let mut ids = Vec::with_capacity(nums.len());
+            for n in nums {
+                let Some(ep) = season_episodes
+                    .iter()
+                    .find(|e| e.episode_number == n)
+                    .or_else(|| {
+                        season_episodes
+                            .iter()
+                            .find(|e| e.absolute_episode_number == Some(n))
+                    })
+                else {
+                    return Vec::new();
+                };
+                ids.push(ep.id);
+            }
+            return ids;
+        }
+        manual_import::ExplicitParse::None => {}
+    }
+    if release.full_season || looks_like_season_pack(&release.title, season) {
+        season_episodes.into_iter().map(|e| e.id).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// True when a release title explicitly identifies a pack for `season`
+/// (`(S1)`, `S01`, `Season 1`, `Сезон 1`, `complete`, `season pack`,
+/// `full season`, or an explicit episode range like `01-12` / `01~12`).
+fn looks_like_season_pack(title: &str, season: u32) -> bool {
+    let stem = manual_import::cleaned_stem(title);
+    let lower = stem.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    for tok in &tokens {
+        if let Some(rest) = tok.strip_prefix('s')
+            && !rest.is_empty()
+            && rest.len() <= 2
+            && rest.chars().all(|c| c.is_ascii_digit())
+            && rest.parse::<u32>().ok() == Some(season)
+        {
+            return true;
+        }
+        if *tok == "complete" {
+            return true;
+        }
+    }
+    for pair in tokens.windows(2) {
+        if matches!(pair[0], "season" | "сезон")
+            && pair[1].chars().all(|c| c.is_ascii_digit())
+            && pair[1].parse::<u32>().ok() == Some(season)
+        {
+            return true;
+        }
+        if matches!(pair[1], "season" | "сезон")
+            && pair[0].chars().all(|c| c.is_ascii_digit())
+            && pair[0].parse::<u32>().ok() == Some(season)
+        {
+            return true;
+        }
+        if matches!((pair[0], pair[1]), ("season", "pack") | ("full", "season")) {
+            return true;
+        }
+    }
+
+    // Check explicit numeric ranges like "01-12", "1-12", "01~12" in the
+    // cleaned title (years/resolutions/codecs were already stripped).
+    for chunk in
+        lower.split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '(' | ')' | '|'))
+    {
+        let Some((a, b)) = chunk.split_once('-').or_else(|| chunk.split_once('~')) else {
+            continue;
+        };
+        let a = a.trim_matches(|c: char| !c.is_ascii_digit());
+        let b = b.trim_matches(|c: char| !c.is_ascii_digit());
+        if !a.is_empty()
+            && !b.is_empty()
+            && a.len() <= 3
+            && b.len() <= 3
+            && a.chars().all(|c| c.is_ascii_digit())
+            && b.chars().all(|c| c.is_ascii_digit())
+            && let (Ok(start), Ok(end)) = (a.parse::<u32>(), b.parse::<u32>())
+            && (1..=100).contains(&start)
+            && start < end
+            && end <= 200
+        {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Builds the `POST /api/v3/release` override payload required by Sonarr and
@@ -1472,5 +1586,77 @@ mod tests {
             .unwrap_err();
         server.join().unwrap();
         assert_eq!(err.to_string(), "Indexer disabled");
+    }
+
+    #[test]
+    fn override_season_episode_ids_guards_single_episodes() {
+        let make_ep = |id: i64, season: u32, number: u32| Episode {
+            id,
+            season_number: season,
+            episode_number: number,
+            title: None,
+            air_date_utc: None,
+            has_file: false,
+            overview: None,
+            runtime: None,
+            finale_type: None,
+            absolute_episode_number: None,
+            episode_file_id: 0,
+        };
+        let episodes = vec![make_ep(101, 1, 1), make_ep(102, 1, 2), make_ep(201, 2, 1)];
+        let make_rel = |title: &str, full_season: bool| -> Release {
+            serde_json::from_value(json!({
+                "guid": "g",
+                "indexerId": 1,
+                "title": title,
+                "fullSeason": full_season,
+                "quality": {"quality": {"id": 8, "name": "WEBDL-1080p"}},
+            }))
+            .unwrap()
+        };
+
+        // Single-episode release sends only that episode id.
+        assert_eq!(
+            override_season_episode_ids(&make_rel("Show.S01E02.1080p", false), 1, &episodes),
+            vec![102]
+        );
+        assert_eq!(
+            override_season_episode_ids(&make_rel("Show - Серія 02 [1080p]", false), 1, &episodes),
+            vec![102]
+        );
+
+        // Full season packs (flag or title marker) send all season episodes.
+        assert_eq!(
+            override_season_episode_ids(&make_rel("Show.2026.1080p", true), 1, &episodes),
+            vec![101, 102]
+        );
+        assert_eq!(
+            override_season_episode_ids(
+                &make_rel("Nippon Sangoku (S1) (2026) WEB-DL 1080", false),
+                1,
+                &episodes
+            ),
+            vec![101, 102]
+        );
+        assert_eq!(
+            override_season_episode_ids(&make_rel("Show Season 1 [1080p]", false), 1, &episodes),
+            vec![101, 102]
+        );
+        assert_eq!(
+            override_season_episode_ids(&make_rel("Show 01-02 [1080p]", false), 1, &episodes),
+            vec![101, 102]
+        );
+
+        // Ambiguous non-season release refuses to claim the whole season.
+        assert!(
+            override_season_episode_ids(&make_rel("Show.2026.1080p", false), 1, &episodes)
+                .is_empty()
+        );
+
+        // Wrong-season release refuses to override.
+        assert!(
+            override_season_episode_ids(&make_rel("Show.S02E01.1080p", false), 1, &episodes)
+                .is_empty()
+        );
     }
 }

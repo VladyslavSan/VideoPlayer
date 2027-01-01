@@ -214,6 +214,7 @@ mod tests {
             runtime: None,
             finale_type: None,
             absolute_episode_number: None,
+            episode_file_id: 0,
         }
     }
 

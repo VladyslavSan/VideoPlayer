@@ -79,6 +79,10 @@ pub struct Replacement {
     /// Whether an automatic `ManualImport` has already been attempted.
     #[serde(default)]
     pub manual_import_attempted: bool,
+    /// Queue download id pinned once this replacement's download is identified,
+    /// so later unrelated downloads can never hijack it.
+    #[serde(default)]
+    pub matched_download: Option<String>,
 }
 
 impl Replacement {
@@ -88,20 +92,34 @@ impl Replacement {
         self.release.is_empty() || same_release(&download.release, &self.release)
     }
 
-    /// Queue entries belonging to this replacement: title matches first, or
-    /// the single newly appeared download if `prior_downloads` was recorded
-    /// and nothing matched by title.
+    /// Queue entries belonging to this replacement: pinned `matched_download`
+    /// exclusively once set, otherwise title matches, otherwise (before the
+    /// download has ever been seen) the single newly appeared download not in
+    /// `prior_downloads`.
     pub fn matching<'a>(&self, downloads: &'a [Download]) -> Vec<&'a Download> {
+        if let Some(pinned) = &self.matched_download {
+            return downloads.iter().filter(|d| d.id == *pinned).collect();
+        }
         let by_title: Vec<&Download> = downloads.iter().filter(|d| self.matches(d)).collect();
         if !by_title.is_empty() {
             return by_title;
         }
-        if let Some(prior) = &self.prior_downloads {
+        if !self.seen
+            && let Some(prior) = &self.prior_downloads
+        {
             let new_ones: Vec<&Download> = downloads
                 .iter()
                 .filter(|d| !prior.iter().any(|p| p == &d.id))
                 .collect();
             if new_ones.len() == 1 {
+                // Never mistake a single weekly episode for a multi-episode
+                // season pack replacement.
+                if matches!(self.target, Target::Season { .. })
+                    && self.old_files.len() > 1
+                    && matches!(&new_ones[0].subject, Subject::Episodes { episodes, .. } if episodes.len() == 1)
+                {
+                    return Vec::new();
+                }
                 return new_ones;
             }
         }
@@ -184,7 +202,10 @@ pub fn step(replacement: &Replacement, downloads: &[Download], files: &[i64], no
     }
     if let Some(blocked) = matching.iter().find(|d| d.state == State::ImportBlocked) {
         let why = blocked.messages.join(" ");
-        return Step::Stuck(format!("{name} can't import it: {why}"));
+        return match replacement.swapped {
+            Some(at) if now - at < IMPORTS_WITHIN => Step::Wait,
+            _ => Step::Stuck(format!("{name} can't import it: {why}")),
+        };
     }
     if matching.iter().any(|d| d.state == State::Failed) {
         return match replacement.swapped {
@@ -290,6 +311,7 @@ mod tests {
             swapped: None,
             prior_downloads: None,
             manual_import_attempted: false,
+            matched_download: None,
         }
     }
 
@@ -520,5 +542,57 @@ mod tests {
         let mut dl = download(State::Downloading, &[]);
         dl.release = "три нації багряного сонця (РГ) 1080p x265.mkv".into();
         assert!(r.matches(&dl));
+    }
+
+    #[test]
+    fn post_swap_import_blocked_waits_until_timeout() {
+        let mut r = replacement();
+        r.swapped = Some(2000);
+        let blocked = [download(State::ImportBlocked, &["Still importing files"])];
+        assert_eq!(step(&r, &blocked, &[], 2060), Step::Wait);
+        assert!(matches!(
+            step(&r, &blocked, &[], 2000 + IMPORTS_WITHIN),
+            Step::Stuck(_)
+        ));
+    }
+
+    #[test]
+    fn pinned_download_prevents_hijack_and_ignores_single_episode_for_pack() {
+        let mut r = replacement();
+        r.target = Target::Season {
+            series: 417,
+            season: 1,
+        };
+        r.release = "Season Pack English".into();
+        r.old_files = vec![10, 11, 12];
+        r.prior_downloads = Some(vec!["OLD".into()]);
+        r.matched_download = Some("PACK".into());
+
+        let mut weekly = download(State::Downloading, &[]);
+        weekly.id = "WEEKLY".into();
+        weekly.release = "Unrelated Weekly".into();
+        // Pinned id is absent: must NOT match the new weekly download.
+        assert!(r.matching(&[weekly.clone()]).is_empty());
+
+        // When unpinned and not yet seen, a single-episode download must NOT
+        // match a multi-episode season replacement.
+        r.matched_download = None;
+        weekly.subject = Subject::Episodes {
+            show: "Show".into(),
+            year: None,
+            episodes: vec![(1, 5, None)],
+        };
+        assert!(r.matching(&[weekly]).is_empty());
+
+        // A multi-episode download does match before being seen.
+        let mut pack = download(State::Downloading, &[]);
+        pack.id = "PACK".into();
+        pack.release = "Сезон 1".into();
+        pack.subject = Subject::Episodes {
+            show: "Show".into(),
+            year: None,
+            episodes: vec![(1, 1, None), (1, 2, None), (1, 3, None)],
+        };
+        assert_eq!(r.matching(&[pack]).len(), 1);
     }
 }

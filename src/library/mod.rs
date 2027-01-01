@@ -160,9 +160,9 @@ impl Library {
         }
     }
 
-    /// Whether the folders are being scanned or a server's library fetched.
+    /// Whether the folders are being scanned, the cache is loading, or a server's library is fetched.
     pub fn is_loading(&self) -> bool {
-        self.scanning.scanning || self.is_fetching()
+        self.fetching.loading_cache || self.scanning.scanning || self.is_fetching()
     }
 
     /// Whether a server's library is being fetched.
