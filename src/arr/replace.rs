@@ -7,7 +7,7 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::activity::{Download, State, Subject};
 use super::{Client, Kind};
@@ -51,6 +51,18 @@ struct MediaFile {
     season_number: Option<u32>,
 }
 
+/// An import the app was asked for, to follow to its end.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Import {
+    /// The app's command, if it gave one.
+    pub command: Option<i64>,
+    /// The episodes it's of; none for a movie.
+    pub episodes: Vec<i64>,
+    /// The files there were before.
+    pub before: Vec<i64>,
+}
+
 /// A replacement under way.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -68,7 +80,7 @@ pub struct Replacement {
     /// Its download has been in the queue.
     #[serde(default)]
     pub seen: bool,
-    /// When the old files were deleted for it, in Unix seconds.
+    /// When its import over the old files started, in Unix seconds.
     #[serde(default)]
     pub swapped: Option<i64>,
     /// Queue download ids already present for this target before grabbing;
@@ -83,6 +95,9 @@ pub struct Replacement {
     /// so later unrelated downloads can never hijack it.
     #[serde(default)]
     pub matched_download: Option<String>,
+    /// Its import, once started.
+    #[serde(default)]
+    pub importing: Option<Import>,
 }
 
 impl Replacement {
@@ -132,9 +147,9 @@ impl Replacement {
 pub enum Step {
     /// The download is coming, or its import.
     Wait,
-    /// The download has finished and was refused as no better: delete
-    /// these old files, then have it imported.
-    Swap(Vec<i64>),
+    /// The download has finished and was refused as no better than what's
+    /// there: import it anyway.
+    Swap,
     /// The new files are in.
     Done,
     /// The download went away without replacing anything: the old files
@@ -146,7 +161,7 @@ pub enum Step {
 
 /// How long a sent release may take to show in the queue.
 const SHOWS_UP_WITHIN: i64 = 30 * 60;
-/// How long an import may take once the old files are gone.
+/// How long an import may take that isn't followed by its command.
 const IMPORTS_WITHIN: i64 = 10 * 60;
 
 /// Refused only for not being better than the files there are: each file
@@ -185,14 +200,10 @@ fn same_release(a: &str, b: &str) -> bool {
 pub fn step(replacement: &Replacement, downloads: &[Download], files: &[i64], now: i64) -> Step {
     let name = replacement.target.kind().name();
     let matching = replacement.matching(downloads);
-    let old_here: Vec<i64> = (replacement.old_files.iter())
-        .copied()
-        .filter(|id| files.contains(id))
-        .collect();
     let new_here = files.iter().any(|id| !replacement.old_files.contains(id));
     if let Some(refused) = matching.iter().find(|d| refused_as_no_better(d)) {
         return match replacement.swapped {
-            None => Step::Swap(old_here),
+            None => Step::Swap,
             Some(at) if now - at < IMPORTS_WITHIN => Step::Wait,
             Some(_) => Step::Stuck(format!(
                 "{name} still won't import it: {}",
@@ -255,14 +266,6 @@ impl Client {
         Ok(files.map(|f| f.id).collect())
     }
 
-    /// Deletes a file (into the app's recycle bin, if it has one set).
-    pub fn delete_file(&self, target: Target, id: i64) -> Result<()> {
-        match target {
-            Target::Movie { .. } => self.delete(&format!("/moviefile/{id}")),
-            Target::Season { .. } => self.delete(&format!("/episodefile/{id}")),
-        }
-    }
-
     /// Its downloads in the queue.
     pub fn downloads_of(&self, target: Target) -> Result<Vec<Download>> {
         let path = match target {
@@ -274,14 +277,6 @@ impl Client {
         let records = self.get(&path)?;
         let downloads = super::activity::downloads(records);
         Ok(downloads.into_iter().filter(|d| target.has(d)).collect())
-    }
-
-    /// Asks the app to look at its finished downloads again, importing
-    /// what it now can.
-    pub fn import_finished(&self) -> Result<()> {
-        let command = json!({ "name": "RefreshMonitoredDownloads" });
-        let _: Value = self.request("POST", "/command", Some(&command))?;
-        Ok(())
     }
 
     /// The Radarr movie with this TMDB id, and whether it has a file.
@@ -312,6 +307,7 @@ mod tests {
             prior_downloads: None,
             manual_import_attempted: false,
             matched_download: None,
+            importing: None,
         }
     }
 
@@ -356,7 +352,7 @@ mod tests {
                 "Not an upgrade for existing movie file. Existing quality: Bluray-1080p.",
             ],
         )];
-        assert_eq!(step(&r, &refused, &[10], 2000), Step::Swap(vec![10]));
+        assert_eq!(step(&r, &refused, &[10], 2000), Step::Swap);
         // Once swapped, the import is waited for, then given up on.
         r.swapped = Some(2000);
         assert_eq!(step(&r, &refused, &[], 2100), Step::Wait);
@@ -471,7 +467,7 @@ mod tests {
             &["Not a Custom Format upgrade for existing movie file(s)."],
         );
         refused.release = "Weathering With You 2019 1080p.mkv".into();
-        assert_eq!(step(&r, &[refused], &[10], 2000), Step::Swap(vec![10]));
+        assert_eq!(step(&r, &[refused], &[10], 2000), Step::Swap);
     }
 
     #[test]
@@ -481,7 +477,7 @@ mod tests {
             State::ImportBlocked,
             &["Not a quality revision upgrade for existing movie file(s)."],
         )];
-        assert_eq!(step(&r, &refused, &[10], 2000), Step::Swap(vec![10]));
+        assert_eq!(step(&r, &refused, &[10], 2000), Step::Swap);
     }
 
     #[test]
@@ -524,7 +520,7 @@ mod tests {
 
         assert_eq!(
             step(&r, &[old_dl.clone(), cyrillic_dl.clone()], &[10, 11], 2000),
-            Step::Swap(vec![10, 11])
+            Step::Swap
         );
 
         // Two new unknown downloads: refuse to guess.

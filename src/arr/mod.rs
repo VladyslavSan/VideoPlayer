@@ -30,12 +30,12 @@ pub use add::{AddOptions, Candidate, Monitor, Setup};
 #[cfg(test)]
 pub use add::{Habits, RootFolder, Tag};
 pub use library::{Art, Have, MovieState, Tracked};
-pub use manual_import::AutoImportOutcome;
+pub use manual_import::{AutoImportOutcome, COMMAND_MAX, episode_count};
 pub use metadata::{Collection, CollectionMovie, MetaEpisode, show_episodes};
 pub use picture::readable;
 pub use release_tags::tags as release_tags;
 pub use replace::{
-    Replacement, Step as ReplaceStep, Target, refused_as_no_better, step as replace_step,
+    Import, Replacement, Step as ReplaceStep, Target, refused_as_no_better, step as replace_step,
 };
 pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
 pub use versions::{DiskAvailability, DownloadedVersion, InUse};
@@ -387,11 +387,6 @@ impl Client {
             .with_context(|| format!("unexpected answer from {}; is this {name}?", self.base))
     }
 
-    /// DELETE; the answer is empty.
-    fn delete(&self, path: &str) -> Result<()> {
-        self.send("DELETE", path, None).map(drop)
-    }
-
     /// Sends the request, returning the HTTP status and body verbatim on
     /// non-2xx responses (already logged).
     fn send_raw(
@@ -402,11 +397,6 @@ impl Client {
     ) -> Result<std::result::Result<ureq::http::Response<ureq::Body>, (u16, String)>> {
         let url = format!("{}/api/v3{path}", self.base);
         let sent = match (method, body) {
-            ("DELETE", _) => self
-                .agent
-                .delete(&url)
-                .header("X-Api-Key", &self.key)
-                .call(),
             ("PUT", Some(body)) => self
                 .agent
                 .put(&url)

@@ -9,15 +9,16 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Client, Episode, Kind, Subject, Target, encode};
+use super::replace::Import;
+use super::{Client, Download, Episode, Kind, Subject, Target, encode};
 
 /// How long an import may run before the app stops waiting for it.
-const COMMAND_MAX: Duration = Duration::from_secs(3 * 60 * 60);
+pub const COMMAND_MAX: Duration = Duration::from_secs(3 * 60 * 60);
 /// Answers missed in a row before the import counts as lost track of.
 const COMMAND_UNANSWERED: u32 = 20;
 
 /// "1 episode", "3 episodes".
-pub(super) fn episode_count(count: usize) -> String {
+pub fn episode_count(count: usize) -> String {
     format!("{count} episode{}", if count == 1 { "" } else { "s" })
 }
 
@@ -272,20 +273,6 @@ impl Client {
         ))
     }
 
-    /// Computes a replacement `ManualImport` plan and verifies it covers
-    /// every episode represented by `old_here` before any old file is deleted.
-    pub fn plan_replacement_manual_import(
-        &self,
-        download_id: &str,
-        series_id: i64,
-        season: u32,
-        old_here: &[i64],
-    ) -> Result<Option<ImportPlan>> {
-        Ok(self
-            .plan_replacement_manual_import_explained(download_id, series_id, season, old_here)?
-            .ok())
-    }
-
     /// Computes a replacement `ManualImport` plan and verifies coverage,
     /// returning a clear user-facing reason if unsafe.
     pub fn plan_replacement_manual_import_explained(
@@ -344,43 +331,68 @@ impl Client {
         Ok(())
     }
 
-    /// Imports `files` over whatever `target` has now, waits for the app to
-    /// finish, and checks that everything in `episode_ids` (or the movie)
-    /// really got a new file.
+    /// Starts importing `plan` over whatever `target` has now.
     ///
     /// Nothing is deleted beforehand: Sonarr and Radarr replace each old file
     /// themselves as its new one is imported, so a file that can't be read
-    /// (or an app that stops) never costs the ones not reached yet. The app
-    /// calls the command completed even when files in it failed, hence the
-    /// check.
-    pub(super) fn import_over(
+    /// (or an app that stops) never costs the ones not reached yet.
+    pub fn start_import(&self, target: Target, plan: &ImportPlan) -> Result<Import> {
+        let before = self.files(target)?;
+        let command = self.run_manual_import_with_mode(&plan.files, "copy")?;
+        Ok(Import {
+            command,
+            episodes: plan.episode_ids.clone(),
+            before,
+        })
+    }
+
+    /// How a started import ended, or `None` while it goes on.
+    pub fn import_ended(
         &self,
         target: Target,
-        files: &[Value],
-        episode_ids: &[i64],
-    ) -> Result<()> {
-        let app = self.kind.name();
-        let before = self.files(target)?;
-        if let Some(id) = self.run_manual_import_with_mode(files, "copy")? {
-            self.wait_for_command(id)?;
+        import: &Import,
+    ) -> Result<Option<std::result::Result<(), String>>> {
+        let ended = match import.command.map(|id| self.command_ended(id)) {
+            None => Ok(()),
+            Some(Ok(Some(ended))) => ended,
+            Some(Ok(None)) => return Ok(None),
+            // The app forgets old commands: what's there now tells, too.
+            Some(Err(e)) => match self.check_imported(target, import) {
+                Ok(Ok(())) => Ok(()),
+                _ => return Err(e),
+            },
+        };
+        match ended {
+            Ok(()) => self.check_imported(target, import).map(Some),
+            failed => Ok(Some(failed)),
         }
+    }
+
+    /// Checks that everything `import` was of really got a new file, as the
+    /// app calls a command completed even when files in it failed.
+    fn check_imported(
+        &self,
+        target: Target,
+        import: &Import,
+    ) -> Result<std::result::Result<(), String>> {
+        let app = self.kind.name();
+        let is_new = |file: i64| !import.before.contains(&file);
         let Target::Season { series, season } = target else {
-            if self.files(target)?.iter().any(|id| !before.contains(id)) {
-                return Ok(());
-            }
-            bail!("{app} finished, but didn't import the movie. Its log says why.");
+            return Ok(match self.files(target)?.into_iter().any(is_new) {
+                true => Ok(()),
+                false => Err(format!(
+                    "{app} finished, but didn't import the movie. Its log says why."
+                )),
+            });
         };
         let episodes = self.episodes(series)?;
-        let wanted = || {
-            episodes
-                .iter()
-                .filter(|e| e.season_number == season && episode_ids.contains(&e.id))
-        };
-        let missed: Vec<&Episode> = wanted()
-            .filter(|e| !e.has_file || before.contains(&e.episode_file_id))
+        let missed: Vec<&Episode> = episodes
+            .iter()
+            .filter(|e| e.season_number == season && import.episodes.contains(&e.id))
+            .filter(|e| !e.has_file || !is_new(e.episode_file_id))
             .collect();
         if missed.is_empty() {
-            return Ok(());
+            return Ok(Ok(()));
         }
         let numbers = |has_file: bool| -> Vec<String> {
             missed
@@ -389,10 +401,11 @@ impl Client {
                 .map(|e| e.episode_number.to_string())
                 .collect()
         };
+        let count = import.episodes.len();
         let mut problem = format!(
             "{app} only imported {} of {}.",
-            episode_ids.len() - missed.len(),
-            episode_count(episode_ids.len())
+            count - missed.len(),
+            episode_count(count)
         );
         let (kept, gone) = (numbers(true), numbers(false));
         if !kept.is_empty() {
@@ -401,28 +414,42 @@ impl Client {
         if !gone.is_empty() {
             problem += &format!(" No file now: {}.", gone.join(", "));
         }
-        bail!("{problem} {app}'s log says why.");
+        Ok(Err(format!("{problem} {app}'s log says why.")))
     }
 
-    /// Imports a season's `plan` and checks that it got there, saying how
-    /// much that was.
-    pub fn import_plan(&self, target: Target, plan: &ImportPlan) -> Result<String> {
-        self.import_over(target, &plan.files, &plan.episode_ids)?;
-        Ok(episode_count(plan.mapped_episodes))
+    /// Imports `plan` over whatever `target` has now, waits for the app to
+    /// finish, and checks that it got there.
+    pub fn import_over(&self, target: Target, plan: &ImportPlan) -> Result<()> {
+        let import = self.start_import(target, plan)?;
+        if let Some(id) = import.command {
+            self.wait_for_command(id)?;
+        }
+        self.check_imported(target, &import)?
+            .map_err(|problem| anyhow::anyhow!(problem))
     }
 
-    /// Imports a finished movie download over the file there is, or says why
-    /// it can't be.
-    pub fn replace_movie(
+    /// Plans importing a finished download over what `target` has of the
+    /// same: only the episodes the download is of, and each of them.
+    pub fn plan_replacing(
         &self,
-        movie: i64,
-        download_id: &str,
-    ) -> Result<std::result::Result<(), String>> {
-        let target = Target::Movie { movie };
-        let items = self.manual_import_for(Some(download_id), None, target)?;
-        match plan_movie_import(&items, movie, Some(download_id), None) {
-            Ok(file) => self.import_over(target, &[file], &[]).map(Ok),
-            Err(reason) => Ok(Err(reason)),
+        target: Target,
+        download: &Download,
+    ) -> Result<std::result::Result<ImportPlan, String>> {
+        let Some(id) = download.download_id.as_deref() else {
+            return Ok(Err(format!(
+                "{} didn't say which download this is",
+                self.kind.name()
+            )));
+        };
+        match target {
+            Target::Season { series, season } => {
+                let old = self.files_of_episodes(series, season, &download.subject)?;
+                self.plan_replacement_manual_import_explained(id, series, season, &old)
+            }
+            Target::Movie { movie } => {
+                let items = self.manual_import_for(Some(id), None, target)?;
+                Ok(plan_movie_import(&items, movie, Some(id), None))
+            }
         }
     }
 
@@ -451,6 +478,24 @@ impl Client {
         Ok(files)
     }
 
+    /// How a command ended, or `None` while it goes on.
+    fn command_ended(&self, id: i64) -> Result<Option<std::result::Result<(), String>>> {
+        let command: Value = self.get(&format!("/command/{id}"))?;
+        Ok(match command["status"].as_str().unwrap_or("") {
+            "completed" => Some(Ok(())),
+            status @ ("failed" | "aborted" | "cancelled" | "orphaned") => {
+                let detail = command["message"]
+                    .as_str()
+                    .or_else(|| command["exception"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("its log says why");
+                let app = self.kind.name();
+                Some(Err(format!("{app}'s import {status}: {detail}")))
+            }
+            _ => None,
+        })
+    }
+
     /// Waits until the command has finished, however long the app needs: a
     /// season copied between disks takes many minutes.
     pub fn wait_for_command(&self, id: i64) -> Result<()> {
@@ -465,25 +510,11 @@ impl Client {
     ) -> Result<()> {
         let app = self.kind.name();
         let start = Instant::now();
-        let path = format!("/command/{id}");
         let mut unanswered = 0;
         loop {
-            match self.get::<Value>(&path) {
-                Ok(command) => {
-                    unanswered = 0;
-                    match command["status"].as_str().unwrap_or("") {
-                        "completed" => return Ok(()),
-                        status @ ("failed" | "aborted" | "cancelled" | "orphaned") => {
-                            let detail = command["message"]
-                                .as_str()
-                                .or_else(|| command["exception"].as_str())
-                                .filter(|s| !s.trim().is_empty())
-                                .unwrap_or("its log says why");
-                            bail!("{app}'s import {status}: {detail}");
-                        }
-                        _ => {}
-                    }
-                }
+            match self.command_ended(id) {
+                Ok(Some(ended)) => return ended.map_err(|problem| anyhow::anyhow!(problem)),
+                Ok(None) => unanswered = 0,
                 // One missed answer doesn't mean the import stopped.
                 Err(e) => {
                     unanswered += 1;
@@ -736,15 +767,15 @@ pub(super) fn plan_manual_import_explained(
     })
 }
 
-/// The `ManualImport` file entry for a movie's download, or why there isn't
-/// a safe one: exactly one video that isn't an extra, refused (if at all)
-/// only for the file there is.
+/// The `ManualImport` plan for a movie's download, or why there isn't a safe
+/// one: exactly one video that isn't an extra, refused (if at all) only for
+/// the file there is.
 pub(super) fn plan_movie_import(
     items: &[ManualImportItem],
     movie: i64,
     download_id: Option<&str>,
     folder_name: Option<&str>,
-) -> std::result::Result<Value, String> {
+) -> std::result::Result<ImportPlan, String> {
     let videos: Vec<&ManualImportItem> = match items {
         [only] => vec![only],
         _ => items
@@ -786,7 +817,11 @@ pub(super) fn plan_movie_import(
     if let Some(download_id) = download_id.filter(|id| !id.is_empty()) {
         entry["downloadId"] = json!(download_id);
     }
-    Ok(entry)
+    Ok(ImportPlan {
+        files: vec![entry],
+        mapped_episodes: 0,
+        episode_ids: Vec::new(),
+    })
 }
 
 /// Returns the first rejection text on `item` that is NOT on our whitelist of

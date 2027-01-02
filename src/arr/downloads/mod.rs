@@ -386,37 +386,38 @@ fn resolve_blocked_download(client: &Client, download: &Download) -> anyhow::Res
     };
     let app = client.kind.name();
     let missing = |what: &str| anyhow::anyhow!("{app} didn't say which {what} this is");
-    let download_id = download
-        .download_id
-        .as_deref()
-        .ok_or_else(|| missing("download"))?;
-    if client.kind == Kind::Radarr {
-        let movie = download.movie_id.ok_or_else(|| missing("movie"))?;
-        client
-            .replace_movie(movie, download_id)?
-            .map_err(|reason| anyhow::anyhow!("Can't replace safely: {reason}"))?;
-        return Ok("Replaced the movie.".into());
-    }
-    let series = download.series_id.ok_or_else(|| missing("show"))?;
-    let season = single_season(&download.subject)
-        .ok_or_else(|| anyhow::anyhow!("The download has several seasons."))?;
-    let (plan, done) = match action {
-        BlockedAction::ReplaceExisting => {
-            let old = client.files_of_episodes(series, season, &download.subject)?;
+    let target = match client.kind {
+        Kind::Radarr => ReplaceTarget::Movie {
+            movie: download.movie_id.ok_or_else(|| missing("movie"))?,
+        },
+        Kind::Sonarr => ReplaceTarget::Season {
+            series: download.series_id.ok_or_else(|| missing("show"))?,
+            season: single_season(&download.subject)
+                .ok_or_else(|| anyhow::anyhow!("The download has several seasons."))?,
+        },
+    };
+    let (plan, done) = match (action, target) {
+        (BlockedAction::Import, ReplaceTarget::Season { series, season }) => {
+            let id = download.download_id.as_deref();
+            let id = id.ok_or_else(|| missing("download"))?;
             let plan = client
-                .plan_replacement_manual_import_explained(download_id, series, season, &old)?
-                .map_err(|reason| anyhow::anyhow!("Can't replace safely: {reason}"))?;
-            (plan, "Replaced")
-        }
-        BlockedAction::Import => {
-            let plan = client
-                .plan_manual_import_explained(download_id, series, season, false)?
+                .plan_manual_import_explained(id, series, season, false)?
                 .map_err(|reason| anyhow::anyhow!("Can't import automatically: {reason}"))?;
             (plan, "Imported")
         }
+        _ => {
+            let plan = client
+                .plan_replacing(target, download)?
+                .map_err(|reason| anyhow::anyhow!("Can't replace safely: {reason}"))?;
+            (plan, "Replaced")
+        }
     };
-    let imported = client.import_plan(ReplaceTarget::Season { series, season }, &plan)?;
-    Ok(format!("{done} {imported}."))
+    client.import_over(target, &plan)?;
+    let what = match target {
+        ReplaceTarget::Movie { .. } => "the movie".to_string(),
+        ReplaceTarget::Season { .. } => crate::arr::episode_count(plan.mapped_episodes),
+    };
+    Ok(format!("{done} {what}."))
 }
 
 #[cfg(test)]

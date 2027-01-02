@@ -7,7 +7,7 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
 ### Backend quirk
 - Indexers often report an English or romanized release title (e.g. `Nippon Sangoku (S1) (2026) WEBRip Ai Rem 1080p ...`), while qBittorrent/Sonarr report the torrent's internal folder/display name in another language (e.g. Cyrillic `Три нації багряного сонця [РГ][1080p x265]`).
 - Sonarr/Radarr refuse replacement downloads with `"Not a quality revision upgrade..."` / `"Not an upgrade..."` / `"Not a Custom Format upgrade..."`, accompanied by the summary line `"One or more episodes expected in this release were not imported or missing..."`.
-- Previously, `Replacement::matches` stripped all non-ASCII characters and matched only by release title, so cross-language torrents were never recognized and the old files were never deleted to unblock the swap.
+- Previously, `Replacement::matches` stripped all non-ASCII characters and matched only by release title, so cross-language torrents were never recognized and never replaced anything.
 
 ### Our behavior
 - `release_key` (`src/arr/replace.rs`) preserves Unicode alphanumeric characters (lowercased) instead of ASCII-only.
@@ -17,10 +17,10 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
   2. Title match (`self.matches(d)`).
   3. Before the download has ever been seen (`!self.seen`), if `prior_downloads` was recorded, the **single** newly appeared download whose `id` is not in `prior_downloads` — except a single-episode download is never matched as a multi-episode season replacement (`old_files.len() > 1`).
 - `step()` and `advance()` both use `Replacement::matching`.
-- While `replacement.swapped == Some(at)` and `now - at < IMPORTS_WITHIN`, `step()` continues returning `Step::Wait` even if the queue item is still `State::ImportBlocked`, so slow imports (over 60 s) are never falsely reported as failed.
+- A started import is followed by its command (section 2), for up to 3 hours. For replacements saved by older versions, which only have `swapped == Some(at)`, `step()` continues returning `Step::Wait` even if the queue item is still `State::ImportBlocked`, while `now - at < IMPORTS_WITHIN`.
 
 ### Edge cases
-- **Ambiguous new downloads:** If 2 or more unknown downloads appear after the snapshot, `Replacement::matching` returns empty and `step()` waits rather than guessing and deleting the wrong files.
+- **Ambiguous new downloads:** If 2 or more unknown downloads appear after the snapshot, `Replacement::matching` returns empty and `step()` waits rather than guessing and replacing the wrong files.
 - **Legacy saved replacements:** `prior_downloads`, `manual_import_attempted`, and `matched_download` are `#[serde(default)]`, so existing saved replacements load cleanly without migration.
 
 ## 2. Automated Sonarr `ManualImport`
@@ -43,11 +43,11 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
      - **Stage B (batch diff across `>= 2` files):** isolates the single varying numeric slot across aligned tokens (or stripped common char prefix/suffix), ignoring constant numbers in titles like `Mob Psycho 100` or `86`.
      - **Stage C (single remaining file):** strips season and non-episode qualifiers (`S01`, `Season 1`, `Сезон 1`, `part`, `pt`, `disc`, `disk`, `cd`, `vol`, `volume`, `cour`, `ver`, `version`, `часть`, `частина`, `диск`, `том`) and accepts the lone remaining integer.
   5. Resolves parsed episode numbers against `season` episodes by `episode_number`, falling back to `absolute_episode_number` (anime Season 2+).
-  6. For replacements, `plan_replacement_manual_import` verifies the plan replaces **every** episode owned by `old_here` (`ImportPlan::check_covers_old_files`, via `episode_file_id`, with a `has_file` + count fallback when it is 0 everywhere) and that no other episode shares a replaced file (`check_keeps_episodes`).
+  6. For replacements, `plan_replacement_manual_import_explained` verifies the plan replaces **every** episode owned by `old_here` (`ImportPlan::check_covers_old_files`, via `episode_file_id`, with a `has_file` + count fallback when it is 0 everywhere) and that no other episode shares a replaced file (`check_keeps_episodes`).
 - Where it runs automatically:
   - **Replacements (`src/shell/replacing.rs`):**
-    - After old files are already deleted (`swapped.is_some()`), if Sonarr still blocks import for a non-upgrade reason, runs `try_auto_manual_import(..., allow_existing = true)` once.
-    - Before the swap (`swapped.is_none()`), if a mixed refusal would leave the replacement `Stuck`, imports over the old files when `plan_replacement_manual_import(..., &old_here)` finds a valid, full-coverage 1-to-1 plan. Nothing is deleted: Sonarr replaces each file as it imports.
+    - Once the download is refused, as no better or for its file names, `advance()` plans importing it over what there is (`Client::plan_replacing`, shared with the Downloads page): only the episodes the download is of, each of which it must cover. A refused plan ends the replacement with the reason, the old files untouched.
+    - Nothing is ever deleted through the API. The import is started once (`Client::start_import`) and saved with the replacement (`Replacement::importing`), so it's followed across restarts (`Client::import_ended`), and done only when everything in it has a new file.
     - Any error from Sonarr during planning or triggering `ManualImport` is caught and logged, `manual_import_attempted = true` is persisted, and the user is notified rather than retrying every minute forever.
   - **Regular downloads (`src/arr/downloads/mod.rs`):**
     - For any blocked single-season Sonarr download (excluding pure `"not a ... upgrade"` refusals), attempts `try_auto_manual_import(..., allow_existing = false)` once per `download_id`. On trigger, schedules a queue refresh after 5 seconds.
@@ -108,7 +108,11 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
 - `src/shell/replacing.rs`:
   - `tests::bad_or_partial_download_deletes_no_old_files`
   - `tests::sonarr_error_marks_manual_import_attempted`
-  - `tests::a_partly_unreadable_pack_replaces_the_season_without_deleting_it`
+  - `tests::a_refused_release_is_imported_over_the_old_files_without_deleting_them`
+  - `tests::a_single_episode_replaces_only_that_episode`
+  - `tests::what_did_not_get_imported_is_told`
+  - `tests::a_pack_missing_an_episode_is_left_alone`
+  - `tests::an_import_finished_while_sonarr_restarted_still_counts`
 - `src/arr/downloads/mod.rs`:
   - `tests::blocked_action_classifies_sonarr_and_radarr_downloads`
   - `tests::replaces_a_season_without_deleting_it_first`

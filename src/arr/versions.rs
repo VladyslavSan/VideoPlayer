@@ -609,13 +609,13 @@ impl Client {
                         }
                     }
                 }
-                self.import_over(target, &plan.files, &plan.episode_ids)?;
+                self.import_over(target, &plan)?;
                 Ok(format!("Switched {}.", episode_count(plan.mapped_episodes)))
             }
             Target::Movie { movie } => {
-                let file = plan_movie_import(&items, movie, download_id.as_deref(), folder_name)
+                let plan = plan_movie_import(&items, movie, download_id.as_deref(), folder_name)
                     .map_err(|reason| anyhow::anyhow!("Can't switch safely: {reason}"))?;
-                self.import_over(target, &[file], &[])?;
+                self.import_over(target, &plan)?;
                 Ok("Switched the movie.".into())
             }
         }
@@ -947,7 +947,8 @@ mod tests {
         let better = "Not an upgrade for existing movie file. Existing quality: Bluray-1080p";
         let plan = |items: &[ManualImportItem]| plan_movie_import(items, 42, None, Some("Heat"));
         let movie = item("/dl/Heat/Heat.1995.mkv", better);
-        let file = plan(&[movie.clone(), item("/dl/Heat/sample.mkv", "Sample")]).unwrap();
+        let found = plan(&[movie.clone(), item("/dl/Heat/sample.mkv", "Sample")]).unwrap();
+        let file = &found.files[0];
         assert_eq!(file["path"], "/dl/Heat/Heat.1995.mkv");
         assert_eq!(
             (&file["movieId"], &file["folderName"]),

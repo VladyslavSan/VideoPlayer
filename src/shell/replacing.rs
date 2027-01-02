@@ -1,6 +1,6 @@
 //! Replacing what's downloaded with a release picked by hand, followed
-//! until it's done: the old file stays while the new release downloads,
-//! and goes once the new one has finished (`arr::replace` says how). Asked
+//! until it's done: the old file stays while the new release downloads, and
+//! until the new one is imported in its place (`arr::replace` says how). Asked
 //! about every minute while the app is open, and told of by notification
 //! when it's done or can't go on. Saved, so a replacement carries on after
 //! a restart.
@@ -19,8 +19,7 @@ use super::preferences::Preferences;
 use super::releases::note;
 use crate::arr::connections::{Connections, Id};
 use crate::arr::{
-    AutoImportOutcome, Client, Download, DownloadState, ReplaceStep, Replacement, Target,
-    refused_as_no_better,
+    COMMAND_MAX, Client, Download, DownloadState, Import, ReplaceStep, Replacement, Target,
 };
 use crate::library::Db;
 use crate::motion::APPEAR;
@@ -47,7 +46,7 @@ enum Progress {
     Waiting,
     /// How far along, when known (0..1).
     Downloading(Option<f32>),
-    /// The old files are gone; the new ones are being imported.
+    /// The new files are being imported in place of the old ones.
     Importing,
 }
 
@@ -179,9 +178,7 @@ impl Replacements {
             this.update(cx, |this, cx| {
                 this.checking.remove(&key);
                 match result {
-                    Ok((step, downloads, manual_import_tried)) => {
-                        this.took(key, step, &downloads, manual_import_tried, cx)
-                    }
+                    Ok(advanced) => this.took(key, advanced, cx),
                     Err(e) => eprintln!("[replacing] {}: {e:#}", key.1.kind().name()),
                 }
             })
@@ -191,14 +188,13 @@ impl Replacements {
     }
 
     /// Takes in the step taken.
-    fn took(
-        &mut self,
-        key: Key,
-        step: ReplaceStep,
-        downloads: &[Download],
-        manual_import_tried: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn took(&mut self, key: Key, advanced: Advanced, cx: &mut Context<Self>) {
+        let Advanced {
+            step,
+            downloads,
+            started,
+            tried,
+        } = advanced;
         let now = crate::library::now();
         // Stopped meanwhile (replaced by another): nothing to do.
         let Some(index) = self.list.iter().position(|r| key_of(r) == key) else {
@@ -211,7 +207,10 @@ impl Replacements {
                 replacement.matched_download = Some(downloads[0].id.clone());
             }
         }
-        if manual_import_tried {
+        if started.is_some() {
+            replacement.importing = started;
+        }
+        if tried {
             replacement.manual_import_attempted = true;
         }
         let app = key.1.kind().name();
@@ -225,14 +224,7 @@ impl Replacements {
                 self.progress.insert(key, progress);
                 None
             }
-            ReplaceStep::Swap(old) => {
-                if !old.is_empty() {
-                    eprintln!(
-                        "[replacing] {}: deleted {} old file(s)",
-                        replacement.title,
-                        old.len()
-                    );
-                }
+            ReplaceStep::Swap => {
                 replacement.swapped = Some(now);
                 self.progress.insert(key, Progress::Importing);
                 None
@@ -338,104 +330,90 @@ fn status(progress: Progress, seen: bool, app: &str) -> String {
     format!("Replacing with the release you picked: {doing}. Yours stays until it's downloaded.")
 }
 
-/// Asks where the replacement is and, once its download has finished but
-/// was refused as no better, deletes the old files and has it imported.
-/// For blocked Sonarr season downloads, also tries one automated
-/// `ManualImport` when filenames can be mapped 1-to-1 unambiguously.
-fn advance(
-    client: &Client,
-    replacement: &Replacement,
-) -> anyhow::Result<(ReplaceStep, Vec<Download>, bool)> {
-    let downloads = client.downloads_of(replacement.target)?;
-    let files = client.files(replacement.target)?;
-    let now = crate::library::now();
-    let mut step = crate::arr::replace_step(replacement, &downloads, &files, now);
-    let matching: Vec<Download> = replacement
-        .matching(&downloads)
-        .into_iter()
-        .cloned()
-        .collect();
-    let mut manual_import_tried = false;
+/// What asking about a replacement came to.
+struct Advanced {
+    step: ReplaceStep,
+    /// Its downloads in the queue.
+    downloads: Vec<Download>,
+    /// The import just started for it.
+    started: Option<Import>,
+    /// Importing it was tried, started or not.
+    tried: bool,
+}
 
-    if let ReplaceStep::Swap(old) = &step {
-        for id in old {
-            client.delete_file(replacement.target, *id)?;
-        }
-        client.import_finished()?;
-    } else if let Target::Season { series, season } = replacement.target
-        && !replacement.manual_import_attempted
-        && let Some(blocked) = matching
-            .iter()
-            .find(|d| d.state == DownloadState::ImportBlocked && d.download_id.is_some())
-        && let Some(dl_id) = blocked.download_id.as_deref()
-    {
-        if replacement.swapped.is_some() {
-            // Case A: old files already deleted, yet Sonarr still blocks import
-            // for a reason other than a pure "not an upgrade" refusal.
-            if !refused_as_no_better(blocked) {
-                manual_import_tried = true;
-                match client.try_auto_manual_import(dl_id, series, season, true) {
-                    Ok(AutoImportOutcome::Triggered(n)) => {
-                        eprintln!(
-                            "[replacing] {}: triggered ManualImport for {n} episode(s)",
-                            replacement.title
-                        );
-                        step = ReplaceStep::Wait;
-                    }
-                    Ok(AutoImportOutcome::Skipped) => {}
-                    Err(e) => {
-                        eprintln!(
-                            "[replacing] {}: ManualImport failed: {e:#}",
-                            replacement.title
-                        );
-                    }
-                }
+/// Asks where the replacement is and, once its download has finished but was
+/// refused, has it imported over the old files if that's safe. The app takes
+/// each old file away itself as its new one comes in; nothing is deleted
+/// here. The import is then followed until everything in it is in place.
+fn advance(client: &Client, replacement: &Replacement) -> anyhow::Result<Advanced> {
+    let target = replacement.target;
+    let app = target.kind().name();
+    let now = crate::library::now();
+    if let Some(import) = &replacement.importing {
+        let started = replacement.swapped.unwrap_or(now);
+        let overdue = now - started > COMMAND_MAX.as_secs() as i64;
+        let step = match client.import_ended(target, import) {
+            Ok(Some(Ok(()))) => ReplaceStep::Done,
+            Ok(Some(Err(problem))) => ReplaceStep::Stuck(problem),
+            Ok(None) if overdue => {
+                ReplaceStep::Stuck(format!("{app} has been importing it for hours."))
             }
-        } else if matches!(step, ReplaceStep::Stuck(_)) {
-            // Case B: mixed refusal (e.g. "not an upgrade" + unparsed file).
-            // Only import over the old files if the download safely covers them all.
-            let old_here: Vec<i64> = replacement
-                .old_files
-                .iter()
-                .copied()
-                .filter(|id| files.contains(id))
-                .collect();
-            manual_import_tried = true;
-            match client.plan_replacement_manual_import(dl_id, series, season, &old_here) {
-                Ok(Some(plan)) => {
-                    // Sonarr replaces each old file itself as it imports
-                    // the new one, so nothing is deleted here.
-                    match client.run_manual_import(&plan.files) {
-                        Ok(()) => {
-                            eprintln!(
-                                "[replacing] {}: triggered ManualImport for {} episode(s)",
-                                replacement.title, plan.mapped_episodes
-                            );
-                            step = ReplaceStep::Swap(Vec::new());
-                        }
-                        Err(e) => eprintln!(
-                            "[replacing] {}: ManualImport failed: {e:#}",
-                            replacement.title
-                        ),
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!(
-                        "[replacing] {}: couldn't plan ManualImport: {e:#}",
-                        replacement.title
-                    );
-                }
-            }
-        }
+            Ok(None) => ReplaceStep::Wait,
+            Err(e) if overdue => ReplaceStep::Stuck(format!("{app} lost track of it: {e:#}.")),
+            Err(e) => return Err(e),
+        };
+        return Ok(Advanced {
+            step,
+            downloads: Vec::new(),
+            started: None,
+            tried: false,
+        });
     }
 
-    Ok((step, matching, manual_import_tried))
+    let downloads = client.downloads_of(target)?;
+    let files = client.files(target)?;
+    let mut advanced = Advanced {
+        step: crate::arr::replace_step(replacement, &downloads, &files, now),
+        downloads: (replacement.matching(&downloads).into_iter())
+            .cloned()
+            .collect(),
+        started: None,
+        tried: false,
+    };
+    let refused = (advanced.downloads.iter()).find(|d| d.state == DownloadState::ImportBlocked);
+    let Some(download) = refused.filter(|_| !replacement.manual_import_attempted) else {
+        return Ok(advanced);
+    };
+    advanced.tried = true;
+    let import = client.plan_replacing(target, download).and_then(|plan| {
+        plan.map(|plan| client.start_import(target, &plan))
+            .map_or_else(|reason| Ok(Err(reason)), |import| import.map(Ok))
+    });
+    let problem = match import {
+        Ok(Ok(import)) => {
+            eprintln!("[replacing] {}: importing it", replacement.title);
+            advanced.step = ReplaceStep::Swap;
+            advanced.started = Some(import);
+            return Ok(advanced);
+        }
+        Ok(Err(reason)) => reason,
+        Err(e) => format!("{e:#}"),
+    };
+    eprintln!(
+        "[replacing] {}: can't import it: {problem}",
+        replacement.title
+    );
+    // Otherwise the step says what the app has against it already.
+    if advanced.step == ReplaceStep::Swap {
+        advanced.step = ReplaceStep::Stuck(format!("{app} can't import it: {problem}."));
+    }
+    Ok(advanced)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arr::fake::{MOVIE, SEASON, Sonarr};
 
     #[test]
     fn the_note_says_where_the_download_is() {
@@ -552,6 +530,7 @@ mod tests {
             prior_downloads: None,
             manual_import_attempted: false,
             matched_download: Some("DL1".into()),
+            importing: None,
         }
     }
 
@@ -570,7 +549,7 @@ mod tests {
             }]"#,
         );
         let client = Client::new(crate::arr::Kind::Sonarr, &url, "secret");
-        let (step, _, tried) = advance(&client, &season_replacement()).unwrap();
+        let Advanced { step, tried, .. } = advance(&client, &season_replacement()).unwrap();
         handle.join().unwrap();
 
         assert!(matches!(step, ReplaceStep::Stuck(_)));
@@ -587,7 +566,7 @@ mod tests {
         let (url, requests, handle) =
             run_fake_sonarr("500 Internal Server Error", r#"{"message":"boom"}"#);
         let client = Client::new(crate::arr::Kind::Sonarr, &url, "secret");
-        let (step, _, tried) = advance(&client, &season_replacement()).unwrap();
+        let Advanced { step, tried, .. } = advance(&client, &season_replacement()).unwrap();
         // Send a dummy connection so the fake server thread exits cleanly if
         // it waited for the 4th request.
         let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());
@@ -599,37 +578,126 @@ mod tests {
         assert!(!seen.iter().any(|r| r.starts_with("DELETE ")));
     }
 
-    /// Sonarr takes the old files away itself, as each new one is imported.
-    #[test]
-    fn a_partly_unreadable_pack_replaces_the_season_without_deleting_it() {
-        use crate::arr::fake::{SEASON, Sonarr};
-        let messages = [
-            "Not an upgrade for existing episode file(s)",
-            "Invalid season or episode",
-        ];
+    const NOT_BETTER: &str = "Not an upgrade for existing episode file(s)";
+
+    /// What's in the library is to be replaced by a finished download of
+    /// `episodes` (0: the movie), which the app refuses, saying `messages`.
+    fn refused(target: Target, episodes: &[u32], messages: &[&str]) -> (Sonarr, Replacement) {
+        let movie = target == MOVIE;
         let sonarr = Sonarr::with(3, |s| {
-            s.download("OLD", "Show S01 Old", 1..=3);
-            s.rejection = Some(messages[1].into());
+            s.download("OLD", "Old", if movie { 0..=0 } else { 1..=3 });
+            s.rejection = messages.last().map(|m| (*m).to_string());
             s.followed.insert("DL1".into(), "/downloads/new".into());
-            for n in 1..=3 {
-                s.disk.insert(format!("/downloads/new/Шоу - {n:02}.mkv"), n);
+            for n in episodes {
+                s.disk
+                    .insert(format!("/downloads/new/Шоу - {n:02}.mkv"), *n);
+                s.queue.push(serde_json::json!({
+                    "id": 1, "downloadId": "DL1", "title": "Show.S01.1080p",
+                    "seriesId": 417, "series": if movie { None } else { Some(serde_json::json!({"title": "Show"})) },
+                    "episode": {"seasonNumber": 1, "episodeNumber": n},
+                    "movie": if movie { Some(serde_json::json!({"title": "Show", "year": 2026})) } else { None },
+                    "trackedDownloadState": "importBlocked", "status": "completed",
+                    "statusMessages": [{"messages": messages}], "size": 100, "sizeleft": 0,
+                }));
             }
-            s.queue.push(serde_json::json!({
-                "id": 1, "downloadId": "DL1", "seriesId": 417, "series": {"title": "Show"},
-                "episode": {"seasonNumber": 1, "episodeNumber": 1}, "title": "Шоу",
-                "trackedDownloadState": "importBlocked", "status": "completed",
-                "statusMessages": [{"messages": messages}], "size": 100, "sizeleft": 0,
-            }));
         });
-        let client = sonarr.client();
         let mut replacement = season_replacement();
-        replacement.target = SEASON;
-        replacement.old_files = client.files(SEASON).unwrap();
-        let (step, _, tried) = advance(&client, &replacement).unwrap();
-        assert!(tried && matches!(step, ReplaceStep::Swap(_)));
-        assert!(sonarr.imported() && !sonarr.deleted());
-        let now = client.files(SEASON).unwrap();
-        assert_eq!(now.len(), 3);
-        assert!(now.iter().all(|id| !replacement.old_files.contains(id)));
+        replacement.target = target;
+        replacement.old_files = client(&sonarr, target).files(target).unwrap();
+        (sonarr, replacement)
+    }
+
+    fn client(sonarr: &Sonarr, target: Target) -> Client {
+        match target {
+            Target::Movie { .. } => sonarr.radarr(),
+            Target::Season { .. } => sonarr.client(),
+        }
+    }
+
+    /// Starts the import, keeping what `took` would, as if saved and loaded.
+    fn start(sonarr: &Sonarr, replacement: &mut Replacement) {
+        let client = client(sonarr, replacement.target);
+        let advanced = advance(&client, replacement).unwrap();
+        assert_eq!(advanced.step, ReplaceStep::Swap);
+        replacement.importing = advanced.started;
+        replacement.swapped = Some(crate::library::now());
+        let saved = serde_json::to_string(replacement).unwrap();
+        *replacement = serde_json::from_str(&saved).unwrap();
+    }
+
+    fn library(sonarr: &Sonarr) -> Vec<i64> {
+        let state = sonarr.state.lock().unwrap();
+        state.library.values().map(|(id, _)| *id).collect()
+    }
+
+    #[test]
+    fn a_refused_release_is_imported_over_the_old_files_without_deleting_them() {
+        let unreadable = [NOT_BETTER, "Invalid season or episode"];
+        for (target, episodes, messages) in [
+            (SEASON, &[1, 2, 3][..], &[NOT_BETTER][..]),
+            (SEASON, &[1, 2, 3], &unreadable),
+            (MOVIE, &[0], &["Not an upgrade for existing movie file"]),
+        ] {
+            let (sonarr, mut replacement) = refused(target, episodes, messages);
+            sonarr.state.lock().unwrap().slow = 1;
+            start(&sonarr, &mut replacement);
+            let client = client(&sonarr, target);
+            let next = || advance(&client, &replacement).unwrap().step;
+            assert_eq!(next(), ReplaceStep::Wait);
+            assert_eq!(next(), ReplaceStep::Done);
+            assert!(!sonarr.deleted());
+            let now = library(&sonarr);
+            assert_eq!(now.len(), episodes.len());
+            assert!(now.iter().all(|id| !replacement.old_files.contains(id)));
+        }
+    }
+
+    /// It used to cost the whole season.
+    #[test]
+    fn a_single_episode_replaces_only_that_episode() {
+        let (sonarr, mut replacement) = refused(SEASON, &[2], &[NOT_BETTER]);
+        let before = library(&sonarr);
+        start(&sonarr, &mut replacement);
+        let step = advance(&sonarr.client(), &replacement).unwrap().step;
+        assert_eq!(step, ReplaceStep::Done);
+        let now = library(&sonarr);
+        assert_eq!((now[0], now[2]), (before[0], before[2]));
+        assert_ne!(now[1], before[1]);
+        assert!(!sonarr.deleted());
+    }
+
+    #[test]
+    fn what_did_not_get_imported_is_told() {
+        let (sonarr, mut replacement) = refused(SEASON, &[1, 2, 3], &[NOT_BETTER]);
+        sonarr.state.lock().unwrap().failing = [2].into();
+        start(&sonarr, &mut replacement);
+        let step = advance(&sonarr.client(), &replacement).unwrap().step;
+        let ReplaceStep::Stuck(why) = step else {
+            panic!("{step:?}");
+        };
+        assert!(why.contains("only imported 2 of 3 episodes"), "{why}");
+        assert!(why.contains("Still the old file: 2"), "{why}");
+    }
+
+    #[test]
+    fn a_pack_missing_an_episode_is_left_alone() {
+        let (sonarr, replacement) = refused(SEASON, &[1, 2, 3], &[NOT_BETTER]);
+        let gone = "/downloads/new/Шоу - 03.mkv";
+        sonarr.state.lock().unwrap().disk.remove(gone);
+        let step = advance(&sonarr.client(), &replacement).unwrap().step;
+        let ReplaceStep::Stuck(why) = step else {
+            panic!("{step:?}");
+        };
+        assert!(why.contains("only covers 2 of 3"), "{why}");
+        assert!(!sonarr.imported() && !sonarr.deleted());
+    }
+
+    #[test]
+    fn an_import_finished_while_sonarr_restarted_still_counts() {
+        let (sonarr, mut replacement) = refused(SEASON, &[1, 2, 3], &[NOT_BETTER]);
+        start(&sonarr, &mut replacement);
+        sonarr.state.lock().unwrap().forgetful = true;
+        let step = advance(&sonarr.client(), &replacement).unwrap().step;
+        assert_eq!(step, ReplaceStep::Done);
     }
 }

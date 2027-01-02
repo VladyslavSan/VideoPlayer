@@ -8,6 +8,8 @@
 //! - a file that fails to import doesn't fail the command;
 //! - the history has a line for each episode, without a download id when the
 //!   import wasn't of a followed download.
+//!
+//! It answers as Radarr too, whose one movie is "episode" 0.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read as _, Write as _};
@@ -20,6 +22,7 @@ use serde_json::{Value, json};
 use super::{Client, Kind, Target};
 
 pub const SERIES: i64 = 417;
+pub const MOVIE: Target = Target::Movie { movie: 42 };
 pub const SEASON: Target = Target::Season {
     series: SERIES,
     season: 1,
@@ -42,6 +45,8 @@ pub struct State {
     pub rejection: Option<String>,
     /// How often a command is "started" before it's done.
     pub slow: u32,
+    /// Commands are forgotten, as after a restart.
+    pub forgetful: bool,
     /// "GET /path?query" of everything asked.
     pub asked: Vec<String>,
     episodes: u32,
@@ -122,7 +127,7 @@ impl State {
         match (method, path) {
             ("GET", "/history/series") => json!(self.history),
             ("GET", "/queue/details") => json!(self.queue),
-            ("GET", "/episodefile") => self
+            ("GET", "/episodefile" | "/moviefile") => self
                 .library
                 .values()
                 .map(|(id, path)| json!({"id": id, "seasonNumber": 1, "path": path, "size": 500}))
@@ -134,28 +139,33 @@ impl State {
                            "hasFile": file > 0, "episodeFileId": file})
                 })
                 .collect(),
-            ("GET", "/manualimport") => match (param("downloadId"), param("seriesId")) {
-                (Some(id), _) => match self.followed.get(&id) {
-                    Some(folder) => self.files_at(folder),
-                    None => json!([]),
-                },
-                (None, Some(_)) => json!([]),
-                (None, None) => self.files_at(&param("folder").unwrap_or_default()),
-            },
+            ("GET", "/manualimport") => {
+                match (param("downloadId"), param("seriesId").or(param("movieId"))) {
+                    (Some(id), _) => match self.followed.get(&id) {
+                        Some(folder) => self.files_at(folder),
+                        None => json!([]),
+                    },
+                    (None, Some(_)) => json!([]),
+                    (None, None) => self.files_at(&param("folder").unwrap_or_default()),
+                }
+            }
             ("POST", "/command") => {
                 if body["name"] == "ManualImport" {
                     for file in body["files"].as_array().unwrap() {
-                        for id in file["episodeIds"].as_array().unwrap() {
+                        let ids = file["episodeIds"].as_array().cloned();
+                        for id in ids.unwrap_or_else(|| vec![json!(100)]) {
                             let episode = (id.as_u64().unwrap() - 100) as u32;
                             if !self.failing.contains(&episode) {
                                 let path = file["path"].as_str().unwrap().to_string();
                                 self.import(&path, episode, file["downloadId"].as_str());
                             }
                         }
+                        self.queue.retain(|d| d["downloadId"] != file["downloadId"]);
                     }
                 }
                 json!({"id": 7, "status": "queued"})
             }
+            ("GET", "/command/7") if self.forgetful => Value::Null,
             ("GET", "/command/7") if self.slow > 0 => {
                 self.slow -= 1;
                 json!({"id": 7, "status": "started"})
@@ -218,6 +228,11 @@ impl Sonarr {
         Client::new(Kind::Sonarr, &self.url, "secret")
     }
 
+    /// The same, asked as Radarr.
+    pub fn radarr(&self) -> Client {
+        Client::new(Kind::Radarr, &self.url, "secret")
+    }
+
     /// Whether anything was deleted.
     pub fn deleted(&self) -> bool {
         let state = self.state.lock().unwrap();
@@ -270,15 +285,21 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> bool {
     }
     let address = address.trim_start_matches("/api/v3");
     let (path, query) = address.split_once('?').unwrap_or((address, ""));
-    let answer = {
+    let (status, answer) = {
         let mut state = state.lock().unwrap();
         state.asked.push(format!("{method} {}", decode(address)));
         let body = serde_json::from_str(&body).unwrap_or_default();
-        state.answer(method, path, query, &body).to_string()
+        let answer = state.answer(method, path, query, &body);
+        let status = if answer.is_null() {
+            "404 Not Found"
+        } else {
+            "200 OK"
+        };
+        (status, answer.to_string())
     };
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
         answer.len()
     );
     true
