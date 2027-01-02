@@ -47,6 +47,8 @@ pub struct State {
     pub slow: u32,
     /// Commands are forgotten, as after a restart.
     pub forgetful: bool,
+    /// Asking for this download's files fails, as in some Radarr versions.
+    pub trips_over: Option<String>,
     /// "GET /path?query" of everything asked.
     pub asked: Vec<String>,
     episodes: u32,
@@ -141,6 +143,9 @@ impl State {
                 .collect(),
             ("GET", "/manualimport") => {
                 match (param("downloadId"), param("seriesId").or(param("movieId"))) {
+                    (Some(id), _) if self.trips_over.as_ref() == Some(&id) => {
+                        json!({"message": "Object reference not set to an instance of an object."})
+                    }
                     (Some(id), _) => match self.followed.get(&id) {
                         Some(folder) => self.files_at(folder),
                         None => json!([]),
@@ -290,7 +295,9 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> bool {
         state.asked.push(format!("{method} {}", decode(address)));
         let body = serde_json::from_str(&body).unwrap_or_default();
         let answer = state.answer(method, path, query, &body);
-        let status = if answer.is_null() {
+        let status = if answer["message"].is_string() {
+            "500 Internal Server Error"
+        } else if answer.is_null() {
             "404 Not Found"
         } else {
             "200 OK"

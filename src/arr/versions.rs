@@ -370,6 +370,9 @@ fn version_key_of(entry: &HistoryEntry, drafts: &HashMap<String, Draft>) -> Opti
     (!name.is_empty()).then(|| format!("rel:{name}"))
 }
 
+/// What the apps answer, as an HTTP 500, when they trip over missing data.
+const NULL_REFERENCE: &str = "Object reference not set";
+
 impl Client {
     /// Discovers versions for `target` from Sonarr/Radarr history, active media
     /// files, and current queue entries.
@@ -515,6 +518,8 @@ impl Client {
             _ => version.folder_path.as_deref(),
         };
         let mut failed = None;
+        // The app looked where the files were, and nothing is there.
+        let mut gone = false;
         if let Some(place) = non_empty(place) {
             match self.manual_import_for(None, Some(place), target) {
                 Ok(mut items) => {
@@ -534,13 +539,19 @@ impl Client {
                     if !items.is_empty() {
                         return Ok((items, None));
                     }
+                    gone = true;
                 }
                 Err(e) => failed = Some(e),
             }
         }
         // By id, the app only answers for downloads it still follows.
         if let Some(id) = non_empty(version.download_id.as_deref()) {
-            let items = self.manual_import_for(Some(id), None, target)?;
+            let items = match self.manual_import_for(Some(id), None, target) {
+                // Some versions of Radarr trip over a download that was
+                // removed from the client, instead of listing nothing.
+                Err(e) if gone && format!("{e:#}").contains(NULL_REFERENCE) => Vec::new(),
+                answer => answer?,
+            };
             if !items.is_empty() {
                 return Ok((items, Some(id.to_string())));
             }
@@ -920,6 +931,21 @@ mod tests {
         let alpha = version(&listed(&sonarr, &db), "Show S01 Alpha");
         let client = sonarr.client();
         drop(sonarr);
+        assert!(client.check_version_on_disk(SEASON, &alpha).is_err());
+    }
+
+    #[test]
+    fn a_download_removed_from_the_client_is_missing_even_if_the_app_trips_over_it() {
+        let (sonarr, db) = (two_packs(), Db::open_in_memory().unwrap());
+        let mut alpha = version(&listed(&sonarr, &db), "Show S01 Alpha");
+        alpha.download_id = Some("GONE".into());
+        sonarr.state.lock().unwrap().trips_over = Some("GONE".into());
+        let client = sonarr.client();
+        assert!(client.check_version_on_disk(SEASON, &alpha).unwrap());
+        sonarr.state.lock().unwrap().disk.clear();
+        assert!(!client.check_version_on_disk(SEASON, &alpha).unwrap());
+        // Nothing says so if it's not known where the files were.
+        (alpha.folder_path, alpha.file_paths) = (None, Vec::new());
         assert!(client.check_version_on_disk(SEASON, &alpha).is_err());
     }
 
