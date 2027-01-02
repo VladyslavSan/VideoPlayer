@@ -328,18 +328,14 @@ impl Shows {
 
     /// Opens the season's release list (searching the indexers), or
     /// closes it.
-    pub(super) fn toggle_releases(&mut self, show: String, season: u32, cx: &mut Context<Self>) {
-        let Some((client, _)) = self.sonarr_for(&show, cx) else {
-            return;
-        };
-        let Some((server, _)) = self.state.series(&show) else {
-            return;
-        };
-        let Some(Answer::Ready(found)) = self.state.answers.get(&show) else {
-            return;
+    fn season_source(&self, show: &str, season: u32, cx: &Context<Self>) -> Option<Source> {
+        let (client, _) = self.sonarr_for(show, cx)?;
+        let (server, _) = self.state.series(show)?;
+        let Answer::Ready(found) = self.state.answers.get(show)? else {
+            return None;
         };
         let downloaded = found.seasons.iter().find(|s| s.number == season);
-        let source = Source {
+        Some(Source {
             client,
             server,
             target: arr::Target::Season {
@@ -348,10 +344,25 @@ impl Shows {
             },
             title: format!("{} · Season {season}", found.title),
             replaces: downloaded.is_some_and(|s| s.downloaded > 0),
+        })
+    }
+
+    pub(super) fn toggle_releases(&mut self, show: String, season: u32, cx: &mut Context<Self>) {
+        let Some(source) = self.season_source(&show, season, cx) else {
+            return;
         };
         let key = ListKey::Season { show, season };
         self.releases
             .update(cx, |releases, cx| releases.toggle(key, source, cx));
+    }
+
+    pub(super) fn toggle_versions(&mut self, show: String, season: u32, cx: &mut Context<Self>) {
+        let Some(source) = self.season_source(&show, season, cx) else {
+            return;
+        };
+        let key = ListKey::Season { show, season };
+        self.releases
+            .update(cx, |releases, cx| releases.toggle_versions(key, source, cx));
     }
 
     /// A release picked from a season's list was sent: its download is
@@ -360,12 +371,14 @@ impl Shows {
         let ListKey::Season { show, season } = &sent.key else {
             return;
         };
-        let key = SeasonKey {
-            show: show.clone(),
-            season: *season,
-        };
-        let grabbed = Request::Grabbed(Instant::now());
-        self.state_mut().requests.insert(key, grabbed);
+        if !sent.switched {
+            let key = SeasonKey {
+                show: show.clone(),
+                season: *season,
+            };
+            let grabbed = Request::Grabbed(Instant::now());
+            self.state_mut().requests.insert(key, grabbed);
+        }
         self.ask(show.clone(), cx);
         cx.notify();
     }

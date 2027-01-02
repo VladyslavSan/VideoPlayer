@@ -25,7 +25,7 @@ pub use attention::Attention;
 use feeds::Answer;
 pub use feeds::{AppFeed, Entry, Feed, Feeds, Quiet, latest, quiet};
 use titles::TitleCache;
-pub use titles::{Target, TitleIndex};
+pub use titles::{Target, TitleIndex, tracked_target};
 
 /// How many history lines are asked for.
 const RECENT_LIMIT: usize = 20;
@@ -378,80 +378,51 @@ fn single_season(subject: &Subject) -> Option<u32> {
     episodes.iter().all(|(s, ..)| *s == first).then_some(first)
 }
 
-/// Executes a validated in-app replace or manual import for a blocked download.
+/// Imports a blocked download, over what there is if it's to replace it, and
+/// checks that it got there.
 fn resolve_blocked_download(client: &Client, download: &Download) -> anyhow::Result<String> {
     let Some(action) = blocked_action(client.kind, download) else {
         bail!("This download can't be resolved automatically.");
     };
-    match client.kind {
-        Kind::Sonarr => {
-            let dl_id = download
-                .download_id
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("Missing download id from Sonarr"))?;
-            let series_id = download
-                .series_id
-                .ok_or_else(|| anyhow::anyhow!("Missing series id from Sonarr"))?;
-            let season = single_season(&download.subject)
-                .ok_or_else(|| anyhow::anyhow!("Download spans multiple seasons"))?;
-            if action == BlockedAction::ReplaceExisting {
-                let target = ReplaceTarget::Season {
-                    series: series_id,
-                    season,
-                };
-                let old_files = client.files(target)?;
-                let plan = match client.plan_replacement_manual_import_explained(
-                    dl_id, series_id, season, &old_files,
-                )? {
-                    Ok(plan) => plan,
-                    Err(reason) => bail!("Can't replace safely: {reason}"),
-                };
-                for (deleted, &file_id) in old_files.iter().enumerate() {
-                    if let Err(e) = client.delete_file(target, file_id) {
-                        bail!(
-                            "Deleted {deleted} old file(s), then failed deleting {file_id}: {e:#}"
-                        );
-                    }
-                }
-                if let Err(e) = client.run_manual_import(&plan.files) {
-                    let _ = client.import_finished();
-                    bail!("Deleted old files, but Sonarr ManualImport failed: {e:#}");
-                }
-                Ok(format!("Replacing {} episode(s)…", plan.mapped_episodes))
-            } else {
-                let plan =
-                    match client.plan_manual_import_explained(dl_id, series_id, season, false)? {
-                        Ok(plan) => plan,
-                        Err(reason) => bail!("Can't import automatically: {reason}"),
-                    };
-                client.run_manual_import(&plan.files)?;
-                Ok(format!("Importing {} episode(s)…", plan.mapped_episodes))
-            }
-        }
-        Kind::Radarr => {
-            let movie_id = download
-                .movie_id
-                .ok_or_else(|| anyhow::anyhow!("Missing movie id from Radarr"))?;
-            let target = ReplaceTarget::Movie { movie: movie_id };
-            let old_files = client.files(target)?;
-            for (deleted, &file_id) in old_files.iter().enumerate() {
-                if let Err(e) = client.delete_file(target, file_id) {
-                    bail!("Deleted {deleted} old file(s), then failed deleting {file_id}: {e:#}");
-                }
-            }
-            client.import_finished()?;
-            Ok("Replacing existing file…".into())
-        }
+    let app = client.kind.name();
+    let missing = |what: &str| anyhow::anyhow!("{app} didn't say which {what} this is");
+    let download_id = download
+        .download_id
+        .as_deref()
+        .ok_or_else(|| missing("download"))?;
+    if client.kind == Kind::Radarr {
+        let movie = download.movie_id.ok_or_else(|| missing("movie"))?;
+        client
+            .replace_movie(movie, download_id)?
+            .map_err(|reason| anyhow::anyhow!("Can't replace safely: {reason}"))?;
+        return Ok("Replaced the movie.".into());
     }
+    let series = download.series_id.ok_or_else(|| missing("show"))?;
+    let season = single_season(&download.subject)
+        .ok_or_else(|| anyhow::anyhow!("The download has several seasons."))?;
+    let (plan, done) = match action {
+        BlockedAction::ReplaceExisting => {
+            let old = client.files_of_episodes(series, season, &download.subject)?;
+            let plan = client
+                .plan_replacement_manual_import_explained(download_id, series, season, &old)?
+                .map_err(|reason| anyhow::anyhow!("Can't replace safely: {reason}"))?;
+            (plan, "Replaced")
+        }
+        BlockedAction::Import => {
+            let plan = client
+                .plan_manual_import_explained(download_id, series, season, false)?
+                .map_err(|reason| anyhow::anyhow!("Can't import automatically: {reason}"))?;
+            (plan, "Imported")
+        }
+    };
+    let imported = client.import_plan(ReplaceTarget::Season { series, season }, &plan)?;
+    Ok(format!("{done} {imported}."))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
-    use std::thread;
+    use crate::arr::fake::{SERIES, Sonarr, State};
 
     fn season_download(messages: &[&str]) -> Download {
         Download {
@@ -533,177 +504,84 @@ mod tests {
         assert_eq!(blocked_action(Kind::Radarr, &radarr_other), None);
     }
 
-    type RecordedRequests = Arc<Mutex<Vec<(String, String)>>>;
+    const NOT_BETTER: &str = "Not a quality revision upgrade for existing episode file(s)";
 
-    fn spawn_fake_sonarr(
-        max_requests: usize,
-        manual_import_body: String,
-        episodes_body: String,
-        files_body: String,
-    ) -> (String, RecordedRequests, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
-        let seen_srv = seen.clone();
-        let handle = thread::spawn(move || {
-            for _ in 0..max_requests {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let header_end = loop {
-                    let n = stream.read(&mut chunk).unwrap();
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break pos + 4;
-                    }
-                };
-                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-                let line = head.lines().next().unwrap_or("").to_string();
-                let content_len = head
-                    .lines()
-                    .find_map(|l| {
-                        let (k, v) = l.split_once(':')?;
-                        k.eq_ignore_ascii_case("content-length")
-                            .then(|| v.trim().parse::<usize>().ok())
-                            .flatten()
-                    })
-                    .unwrap_or(0);
-                while buf.len() < header_end + content_len {
-                    let n = stream.read(&mut chunk).unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let req_body = String::from_utf8_lossy(&buf[header_end..header_end + content_len])
-                    .into_owned();
-                let (status, body) = if line.starts_with("GET /api/v3/episodefile") {
-                    ("200 OK", files_body.as_str())
-                } else if line.starts_with("GET /api/v3/manualimport") {
-                    ("200 OK", manual_import_body.as_str())
-                } else if line.starts_with("GET /api/v3/episode?seriesId=417") {
-                    ("200 OK", episodes_body.as_str())
-                } else if line.starts_with("DELETE /api/v3/episodefile/")
-                    || line.starts_with("POST /api/v3/command")
-                {
-                    ("200 OK", "{}")
-                } else {
-                    ("500 Internal Server Error", r#"{"message":"unexpected"}"#)
-                };
-                seen_srv.lock().unwrap().push((line, req_body));
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(resp.as_bytes()).unwrap();
-                stream.flush().unwrap();
+    /// A season of 3 in the library, and a finished download of `episodes`
+    /// that Sonarr refuses.
+    fn blocked(
+        episodes: &[u32],
+        on_disk: &[u32],
+        rejection: &str,
+        change: impl FnOnce(&mut State),
+    ) -> (Sonarr, Download) {
+        let sonarr = Sonarr::with(3, |s| {
+            s.download("OLD", "Show S01 Old", 1..=3);
+            s.followed.insert("DL1".into(), "/downloads/new".into());
+            for n in on_disk {
+                s.disk
+                    .insert(format!("/downloads/new/Три нації - {n:02}.mkv"), *n);
             }
+            s.rejection = Some(rejection.into());
+            change(s);
         });
-        (format!("http://{addr}"), seen, handle)
+        let mut download = season_download(&[rejection]);
+        download.series_id = Some(SERIES);
+        download.subject = Subject::Episodes {
+            show: "Show".into(),
+            year: None,
+            episodes: episodes.iter().map(|n| (1, *n, None)).collect(),
+        };
+        (sonarr, download)
     }
 
     #[test]
-    fn resolve_blocked_replaces_full_cyrillic_season_pack() {
-        let files_json: String = serde_json::Value::Array(
-            (1..=12)
-                .map(|n| serde_json::json!({"id": 14212 + n, "seasonNumber": 1}))
-                .collect(),
-        )
-        .to_string();
-        let eps_json: String = serde_json::Value::Array(
-            (1..=12)
-                .map(|n| {
-                    serde_json::json!({
-                        "id": 100 + n,
-                        "seasonNumber": 1,
-                        "episodeNumber": n,
-                        "hasFile": true,
-                        "episodeFileId": 14212 + n
-                    })
-                })
-                .collect(),
-        )
-        .to_string();
-        let import_json: String = serde_json::Value::Array(
-            (1..=12)
-                .map(|n| {
-                    serde_json::json!({
-                        "path": format!("/dl/ep{n:02}.mkv"),
-                        "relativePath": format!("Три нації багряного сонця [РГ] - {n:02} [1080p x265].mkv"),
-                        "folderName": "pack",
-                        "episodes": [{"id": 100 + n, "seasonNumber": 1}],
-                        "quality": {"quality": {"id": 15, "name": "WEBRip-1080p"}},
-                        "languages": [{"id": 23, "name": "Ukrainian"}],
-                        "rejections": [{"reason": "Not a quality revision upgrade for existing episode file(s)"}]
-                    })
-                })
-                .collect(),
-        )
-        .to_string();
-
-        // 1 episodefile + 1 manualimport + 1 episode + 12 deletes + 1 command = 16
-        let (url, seen, handle) = spawn_fake_sonarr(16, import_json, eps_json, files_json);
-        let client = Client::new(Kind::Sonarr, &url, "secret");
-        let dl = season_download(&[
-            "One or more episodes expected in this release were not imported or missing from the release",
-            "Not a quality revision upgrade for existing episode file(s)",
-        ]);
-        let msg = resolve_blocked_download(&client, &dl).unwrap();
-        handle.join().unwrap();
-
-        assert_eq!(msg, "Replacing 12 episode(s)…");
-        let seen = seen.lock().unwrap();
-        let deletes = seen
-            .iter()
-            .filter(|(line, _)| line.starts_with("DELETE /api/v3/episodefile/"))
-            .count();
-        assert_eq!(deletes, 12);
-        let (_, cmd_body) = seen
-            .iter()
-            .find(|(line, _)| line.starts_with("POST /api/v3/command"))
-            .unwrap();
-        let cmd: serde_json::Value = serde_json::from_str(cmd_body).unwrap();
-        assert_eq!(cmd["name"], "ManualImport");
-        assert_eq!(cmd["files"].as_array().unwrap().len(), 12);
+    fn replaces_a_season_without_deleting_it_first() {
+        let (sonarr, download) = blocked(&[1, 2, 3], &[1, 2, 3], NOT_BETTER, |_| {});
+        let said = resolve_blocked_download(&sonarr.client(), &download).unwrap();
+        assert_eq!(said, "Replaced 3 episodes.");
+        assert!(!sonarr.deleted());
     }
 
     #[test]
-    fn resolve_blocked_refuses_partial_or_bad_replacement_without_deleting() {
-        let files_json =
-            r#"[{"id":10,"seasonNumber":1},{"id":11,"seasonNumber":1},{"id":12,"seasonNumber":1}]"#
-                .to_string();
-        let eps_json = r#"[
-            {"id":101,"seasonNumber":1,"episodeNumber":1,"hasFile":true,"episodeFileId":10},
-            {"id":102,"seasonNumber":1,"episodeNumber":2,"hasFile":true,"episodeFileId":11},
-            {"id":103,"seasonNumber":1,"episodeNumber":3,"hasFile":true,"episodeFileId":12}
-        ]"#
-        .to_string();
-        let partial_json = r#"[{
-            "path":"/dl/ep01.mkv",
-            "relativePath":"Show.S01E01.mkv",
-            "folderName":"pack",
-            "episodes":[{"id":101,"seasonNumber":1}],
-            "quality":{"quality":{"id":15,"name":"WEBRip-1080p"}},
-            "languages":[{"id":23,"name":"Ukrainian"}],
-            "rejections":[{"reason":"Not a quality revision upgrade for existing episode file(s)"}]
-        }]"#
-        .to_string();
+    fn replaces_one_episode_and_leaves_the_rest() {
+        let (sonarr, download) = blocked(&[2], &[2], NOT_BETTER, |_| {});
+        let before = sonarr.state.lock().unwrap().library.clone();
+        let said = resolve_blocked_download(&sonarr.client(), &download).unwrap();
+        assert_eq!(said, "Replaced 1 episode.");
+        let after = sonarr.state.lock().unwrap().library.clone();
+        let changed: Vec<u32> = (1..=3).filter(|n| before[n] != after[n]).collect();
+        assert_eq!(changed, [2]);
+    }
 
-        let (url, seen, handle) = spawn_fake_sonarr(3, partial_json, eps_json, files_json);
-        let client = Client::new(Kind::Sonarr, &url, "secret");
-        let dl = season_download(&["Not a quality revision upgrade for existing episode file(s)"]);
-        let err = resolve_blocked_download(&client, &dl).unwrap_err();
-        handle.join().unwrap();
+    #[test]
+    fn refuses_a_pack_with_episodes_missing_or_bad_files() {
+        for (on_disk, rejection, why) in [
+            (&[1][..], NOT_BETTER, "only covers 1 of 3"),
+            (&[1, 2, 3], "No audio tracks detected", "No audio tracks"),
+        ] {
+            let (sonarr, mut download) = blocked(&[1, 2, 3], on_disk, rejection, |_| {});
+            download.messages = vec![NOT_BETTER.into()];
+            let result = resolve_blocked_download(&sonarr.client(), &download);
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+            assert!(!sonarr.imported() && !sonarr.deleted());
+        }
+    }
 
-        assert!(
-            err.to_string().contains("only covers 1 of 3"),
-            "unexpected error: {err}"
-        );
-        let seen = seen.lock().unwrap();
-        assert!(!seen.iter().any(|(l, _)| l.starts_with("DELETE ")));
-        assert!(!seen.iter().any(|(l, _)| l.starts_with("POST ")));
+    #[test]
+    fn imports_files_sonarr_cannot_name_and_says_what_failed() {
+        let empty = |s: &mut State| s.library.clear();
+        let unreadable = "Invalid season or episode";
+        let (sonarr, download) = blocked(&[1, 2, 3], &[1, 2, 3], unreadable, empty);
+        let said = resolve_blocked_download(&sonarr.client(), &download).unwrap();
+        assert_eq!(said, "Imported 3 episodes.");
+
+        let (sonarr, download) = blocked(&[1, 2, 3], &[1, 2, 3], unreadable, |s| {
+            s.library.clear();
+            s.failing.insert(3);
+        });
+        let result = resolve_blocked_download(&sonarr.client(), &download);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("No file now: 3"), "{error}");
     }
 }

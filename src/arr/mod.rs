@@ -15,6 +15,8 @@ mod activity;
 mod add;
 pub mod connections;
 pub mod downloads;
+#[cfg(test)]
+pub mod fake;
 mod library;
 mod manual_import;
 mod metadata;
@@ -22,6 +24,7 @@ mod picture;
 mod release_tags;
 mod replace;
 mod seasons;
+mod versions;
 pub use activity::{Download, Event, Recent, State as DownloadState, Subject};
 pub use add::{AddOptions, Candidate, Monitor, Setup};
 #[cfg(test)]
@@ -35,6 +38,7 @@ pub use replace::{
     Replacement, Step as ReplaceStep, Target, refused_as_no_better, step as replace_step,
 };
 pub use seasons::{SeasonSummary, format_date, next_airing, parse_utc, season_end, summarize};
+pub use versions::{DiskAvailability, DownloadedVersion, InUse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -886,7 +890,11 @@ fn override_season_episode_ids(release: &Release, season: u32, episodes: &[Episo
         return Vec::new();
     }
     let stem = manual_import::cleaned_stem(&release.title);
-    match manual_import::parse_explicit_episodes(&stem, season) {
+    let parsed = match manual_import::parse_explicit_episodes(&stem, season) {
+        manual_import::ExplicitParse::WrongSeason => manual_import::ExplicitParse::WrongSeason,
+        other => numbered_episodes(&stem).map_or(other, manual_import::ExplicitParse::Matched),
+    };
+    match parsed {
         manual_import::ExplicitParse::WrongSeason => return Vec::new(),
         manual_import::ExplicitParse::Matched(nums) => {
             let mut ids = Vec::with_capacity(nums.len());
@@ -913,6 +921,55 @@ fn override_season_episode_ids(release: &Release, season: u32, episodes: &[Episo
     } else {
         Vec::new()
     }
+}
+
+/// The episodes a release's title counts: "S2 - 05" is the fifth, "1-5 of
+/// 12" the first five, "12 of 12" all twelve.
+fn numbered_episodes(stem: &str) -> Option<Vec<u32>> {
+    let lower = stem.to_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    // Longer numbers are years and resolutions.
+    let number = |i: usize| -> Option<u32> {
+        let token = tokens.get(i).filter(|t| t.len() <= 3)?;
+        token.parse().ok().filter(|n| *n > 0)
+    };
+    for i in 1..tokens.len() {
+        if matches!(tokens[i], "з" | "из" | "of")
+            && let (Some(last), Some(total)) = (number(i - 1), number(i + 1))
+            && last <= total
+        {
+            // "Season 2, 12 of 12": the 2 is the season's.
+            let of_season = i >= 3 && matches!(tokens[i - 3], "season" | "сезон");
+            let first = i
+                .checked_sub(2)
+                .filter(|_| !of_season)
+                .and_then(number)
+                .filter(|n| *n < last);
+            return match first {
+                Some(first) => Some((first..=last).collect()),
+                None if last == total => Some((1..=last).collect()),
+                None => Some(vec![last]),
+            };
+        }
+    }
+    for (i, token) in tokens.iter().enumerate() {
+        let is_digits = |t: &str| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit());
+        let after = match *token {
+            "season" | "сезон" if number(i + 1).is_some() => i + 2,
+            token if token.strip_prefix('s').is_some_and(is_digits) => i + 1,
+            _ => continue,
+        };
+        // A second number makes it a range: "S2 01-12".
+        if let Some(episode) = number(after)
+            && number(after + 1).is_none()
+        {
+            return Some(vec![episode]);
+        }
+    }
+    None
 }
 
 /// True when a release title explicitly identifies a pack for `season`
@@ -1645,6 +1702,32 @@ mod tests {
         assert_eq!(
             override_season_episode_ids(&make_rel("Show 01-02 [1080p]", false), 1, &episodes),
             vec![101, 102]
+        );
+
+        // A number after the season is one episode of it, a range or a
+        // finished count isn't.
+        let claimed = |title: &str| {
+            let second: Vec<Episode> = (1..=12).map(|n| make_ep(200 + n, 2, n as u32)).collect();
+            override_season_episode_ids(&make_rel(title, false), 2, &second)
+        };
+        for title in [
+            "[SubsPlease] Show S2 - 05 (1080p) [ABCD1234].mkv",
+            "Show Season 2 - 05 [1080p]",
+            "Шоу (Сезон 2) 05 [1080p]",
+        ] {
+            assert_eq!(claimed(title), [205], "{title}");
+        }
+        for title in [
+            "Show S2 01-12 [1080p]",
+            "Show (S2) (2026) WEB-DL 1080",
+            "Шоу (Сезон 2) (12 з 12)",
+            "Шоу (Сезон 2) (1-12 з 12)",
+        ] {
+            assert_eq!(claimed(title).len(), 12, "{title}");
+        }
+        assert_eq!(
+            claimed("Шоу (Сезон 2) (1-5 з 12)"),
+            [201, 202, 203, 204, 205]
         );
 
         // Ambiguous non-season release refuses to claim the whole season.

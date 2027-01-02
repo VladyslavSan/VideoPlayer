@@ -348,6 +348,31 @@ impl Pages {
         let (play_key, restart_key, watched_key) = (item.key(), item.key(), item.key());
         let resume = item.progress().is_some();
         let watched = item.watched;
+        let versions = self.in_radarr(item, cx).and_then(|(movie, file)| {
+            let has_saved = self.releases.read(cx).has_versions(
+                movie.server,
+                crate::arr::Target::Movie { movie: movie.movie },
+            );
+            let viewing = crate::shell::releases::Drawing::of(&self.releases, cx)
+                .is_viewing_versions(&crate::shell::releases::ListKey::Movie {
+                    server: movie.server,
+                    movie: movie.movie,
+                });
+            if !file && !has_saved && !viewing {
+                return None;
+            }
+            let button = radarr::choosing::versions_button(
+                &self.movies,
+                &self.releases,
+                movie,
+                &item.title,
+                file,
+                &self.motion,
+                cx,
+            );
+            let id = format!("details-versions-{}-{}", movie.server, movie.movie);
+            Some(self.motion.arriving(id, div().flex_none().child(button)))
+        });
         let choose = self.in_radarr(item, cx).map(|(movie, file)| {
             let button = radarr::choosing::choose_button(
                 &self.movies,
@@ -392,6 +417,7 @@ impl Pages {
                     this.mark_watched(std::slice::from_ref(&watched_key), !watched, cx)
                 },
             ))
+            .children(versions)
             .children(choose)
             .into_any_element()
     }

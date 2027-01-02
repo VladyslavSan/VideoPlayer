@@ -3,8 +3,11 @@
 //! recently added. `Page` draws what the `Downloads` model holds; a click
 //! on a line asks the shell (`Event`) to open its show or movie.
 
+use std::rc::Rc;
+
 use gpui::{AnyElement, Context, Entity, EventEmitter, FontWeight, div, prelude::*};
 
+use super::page_motion::Motion;
 use super::{Screen, Shell};
 use crate::arr::Kind;
 use crate::arr::connections::Connections;
@@ -24,6 +27,7 @@ pub(super) enum Event {
 
 /// The Downloads page. It keeps nothing of its own: the model has it all.
 pub(super) struct Page {
+    motion: Rc<Motion>,
     downloads: Entity<Downloads>,
     connections: Entity<Connections>,
     library: Entity<Library>,
@@ -36,8 +40,10 @@ impl Page {
         downloads: Entity<Downloads>,
         connections: Entity<Connections>,
         library: Entity<Library>,
+        motion: Rc<Motion>,
     ) -> Self {
         Self {
+            motion,
             downloads,
             connections,
             library,
@@ -57,7 +63,7 @@ impl Page {
         let apps = self.connections.read(cx).apps().connected_ids();
         let mut servers: Vec<i64> = apps.iter().map(|id| id.server).collect();
         servers.dedup();
-        let activity = Activity::of(&self.downloads, cx);
+        let activity = Activity::of(&self.downloads, &self.motion, cx);
         for &server in &servers {
             let kinds: Vec<Kind> = apps
                 .iter()
@@ -118,9 +124,28 @@ impl Shell {
         }
     }
 
-    /// Opens a show's page (at the season, if one is meant) or a movie's.
+    /// Opens a show's page (at the season, if one is meant), a movie's, or
+    /// the Sonarr/Radarr tracked page when Jellyfin doesn't have it.
     pub(super) fn open_target(&mut self, target: &Target, cx: &mut Context<Self>) {
-        self.library_pages
-            .update(cx, |pages, cx| pages.open_target(target, cx));
+        match target {
+            Target::Tracked {
+                server,
+                kind,
+                id,
+                season,
+            } => {
+                let app = crate::arr::connections::Id {
+                    server: *server,
+                    kind: *kind,
+                };
+                self.arr.update(cx, |pages, cx| {
+                    pages.open_tracked_season(app, *id, *season, cx)
+                });
+            }
+            _ => {
+                self.library_pages
+                    .update(cx, |pages, cx| pages.open_target(target, cx));
+            }
+        }
     }
 }

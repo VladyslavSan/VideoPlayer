@@ -9,12 +9,17 @@ use gpui::{
 };
 
 use super::order::{self, ReleaseChoices, SortBy};
-use super::{Before, ListKey, Rearranged, ReleaseList, ReleasePanel, Releases, State};
-use crate::arr::{Release, Target, release_tags};
+use super::{
+    Before, ListKey, PanelMode, Rearranged, ReleaseList, ReleasePanel, Releases, State, Switch,
+    VersionEntry,
+};
+use crate::arr::{DiskAvailability, DownloadedVersion, InUse, Release, Target, release_tags};
 use crate::motion::{self, APPEAR};
 use crate::shell::page_motion::Motion;
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT, widgets};
 
+/// The colour of what's in the library, and of a switch that worked.
+const SWITCHED: u32 = 0x7ad89a;
 /// Longest list drawn at once.
 const SHOWN: usize = 50;
 /// How faint a release the app would reject is drawn.
@@ -148,13 +153,62 @@ impl Drawing {
         }
     }
 
-    /// Whether the list is open (and not closing).
+    /// Whether the release search list is open (and not closing).
     pub(in crate::shell) fn is_choosing(&self, key: &ListKey) -> bool {
         let panel = self.state.panels.get(key);
-        panel.is_some_and(|panel| panel.closing.is_none())
+        panel.is_some_and(|panel| panel.closing.is_none() && panel.mode == PanelMode::Releases)
     }
 
-    /// Choose Release, or Hide Releases while the list is open; `toggle`
+    /// True when `library.db` remembers at least one downloaded version for
+    /// `(server, target)`.
+    pub(in crate::shell) fn has_versions(&self, server: i64, target: Target) -> bool {
+        self.state.known_targets.contains(&(server, target))
+    }
+
+    /// Whether the downloaded versions panel is open (and not closing).
+    pub(in crate::shell) fn is_viewing_versions(&self, key: &ListKey) -> bool {
+        let panel = self.state.panels.get(key);
+        panel.is_some_and(|panel| panel.closing.is_none() && panel.mode == PanelMode::Versions)
+    }
+
+    /// Versions, or Hide Versions while open; never triggers an indexer search.
+    pub(in crate::shell) fn versions_button<V: 'static>(
+        &self,
+        key: &ListKey,
+        large: bool,
+        motion: &Motion,
+        cx: &mut Context<V>,
+        toggle: impl Fn(&mut V, &mut gpui::Window, &mut Context<V>) + 'static,
+    ) -> AnyElement {
+        let slug = key.slug();
+        let label = if self.is_viewing_versions(key) {
+            "Hide Versions"
+        } else {
+            "Versions"
+        };
+        let label = motion.changing_text(format!("versions-label-{slug}"), label, |text| {
+            div().whitespace_nowrap().child(text)
+        });
+        let label = div()
+            .relative()
+            .child(div().opacity(0.0).child("Hide Versions"))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label),
+            );
+        let id = SharedString::from(format!("versions-{slug}"));
+        match large {
+            true => widgets::action_button_with(id, label, cx, toggle),
+            false => widgets::button_with(id, label, cx, toggle),
+        }
+    }
+
+    /// Search Releases, or Hide Search while the list is open; `toggle`
     /// opens or closes it. Keeps its width as its label changes. `large`:
     /// as big as a page's buttons (a movie's), not a row's (a season's).
     pub(in crate::shell) fn choose_button<V: 'static>(
@@ -167,9 +221,9 @@ impl Drawing {
     ) -> AnyElement {
         let slug = key.slug();
         let label = if self.is_choosing(key) {
-            "Hide Releases"
+            "Hide Search"
         } else {
-            "Choose Release"
+            "Search Releases"
         };
         let label = motion.changing_text(format!("choose-label-{slug}"), label, |text| {
             div().whitespace_nowrap().child(text)
@@ -177,8 +231,16 @@ impl Drawing {
         // As wide as the longer label.
         let label = div()
             .relative()
-            .child(div().opacity(0.0).child("Choose Release"))
-            .child(div().absolute().top_0().left_0().child(label));
+            .child(div().opacity(0.0).child("Search Releases"))
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(label),
+            );
         let id = SharedString::from(format!("choose-{slug}"));
         match large {
             true => widgets::action_button_with(id, label, cx, toggle),
@@ -196,50 +258,281 @@ impl Drawing {
     ) -> Option<AnyElement> {
         let panel = self.state.panels.get(key)?;
         let opened = panel.opened;
-        let what = match panel.source.target {
-            Target::Season { season, .. } => format!("season {season}"),
-            Target::Movie { .. } => "the movie".to_string(),
-        };
-        let searching = {
-            let what = what.clone();
-            move || {
-                note(
-                    format!("Searching your indexers for {what}… this can take a minute."),
-                    MUTED,
-                )
+        let body = match panel.mode {
+            PanelMode::Versions => {
+                let waiting = format!("versions-loading-{opened}");
+                let checking = || note("Checking downloaded versions…".into(), MUTED);
+                if panel.versions.is_empty() && panel.versions_loading {
+                    motion.waiting(waiting, checking())
+                } else {
+                    let list = self.versions_block(key, panel, motion, cx);
+                    motion.arriving_over(
+                        waiting,
+                        checking(),
+                        format!("versions-found-{opened}"),
+                        list,
+                    )
+                }
             }
-        };
-        let searching_id = format!("releases-searching-{opened}");
-        let found_id = format!("releases-found-{opened}");
-        let content = match &panel.list {
-            ReleaseList::Searching => motion.waiting(searching_id, searching()),
-            ReleaseList::Failed(e) => motion.arriving_over(
-                searching_id,
-                searching(),
-                found_id,
-                note(e.to_string(), ERROR),
-            ),
-            ReleaseList::Ready(releases) if releases.is_empty() => motion.arriving_over(
-                searching_id,
-                searching(),
-                found_id,
-                note(format!("The indexers found nothing for {what}."), MUTED),
-            ),
-            ReleaseList::Ready(releases) => {
-                let open = OpenList {
-                    drawing: self,
-                    key,
-                    panel,
-                    releases,
-                    motion,
-                    recent: Rearranged::recent(self.state.rearranged.as_ref()),
+            PanelMode::Releases => {
+                let what = match panel.source.target {
+                    Target::Season { season, .. } => format!("season {season}"),
+                    Target::Movie { .. } => "the movie".to_string(),
                 };
-                let list = div().flex().flex_col().gap_2().children(open.draw(cx));
-                motion.arriving_over(searching_id, searching(), found_id, list)
+                let searching = {
+                    let what = what.clone();
+                    move || {
+                        note(
+                            format!("Searching your indexers for {what}… this can take a minute."),
+                            MUTED,
+                        )
+                    }
+                };
+                let searching_id = format!("releases-searching-{opened}");
+                let found_id = format!("releases-found-{opened}");
+                match &panel.list {
+                    ReleaseList::Idle | ReleaseList::Searching => {
+                        motion.waiting(searching_id, searching())
+                    }
+                    ReleaseList::Failed(e) => motion.arriving_over(
+                        searching_id,
+                        searching(),
+                        found_id,
+                        note(e.to_string(), ERROR),
+                    ),
+                    ReleaseList::Ready(releases) if releases.is_empty() => motion.arriving_over(
+                        searching_id,
+                        searching(),
+                        found_id,
+                        note(format!("The indexers found nothing for {what}."), MUTED),
+                    ),
+                    ReleaseList::Ready(releases) => {
+                        let open = OpenList {
+                            drawing: self,
+                            key,
+                            panel,
+                            releases,
+                            motion,
+                            recent: Rearranged::recent(self.state.rearranged.as_ref()),
+                        };
+                        let list = div().flex().flex_col().gap_2().children(open.draw(cx));
+                        motion.arriving_over(searching_id, searching(), found_id, list)
+                    }
+                }
             }
         };
-        Some(motion.fading_out(panel.closing, div().child(content)))
+        Some(motion.fading_out(panel.closing, div().child(body)))
     }
+
+    /// The versions downloaded so far, and how switching between them went.
+    fn versions_block<V: 'static>(
+        &self,
+        key: &ListKey,
+        panel: &ReleasePanel,
+        motion: &Motion,
+        cx: &mut Context<V>,
+    ) -> Div {
+        if panel.versions.is_empty() {
+            return div().child(note("No downloaded versions found.".into(), MUTED));
+        }
+        let opened = panel.opened;
+        let switch = (self.state.switches).get(&(panel.source.server, panel.source.target));
+        let rows: Vec<AnyElement> = panel
+            .versions
+            .iter()
+            .map(|entry| {
+                let row = self.version_row(key, panel, entry, switch, motion, cx);
+                // Anew as it goes into the library or out of it.
+                let (version, in_use) = (&entry.version.version_key, entry.version.in_use);
+                motion.arriving(format!("version-{opened}-{version}-{in_use:?}"), row)
+            })
+            .collect();
+        let ended = switch.and_then(|switch| {
+            let (text, color, how) = match switch.ended.as_ref()? {
+                Ok(said) => (said, SWITCHED, "done"),
+                Err(problem) => (problem, ERROR, "failed"),
+            };
+            let id = format!("switch-{how}-{opened}-{}", switch.version_key);
+            Some(motion.arriving(id, note(text.to_string(), color)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child("Downloaded versions"),
+            )
+            .children(rows)
+            .children(ended)
+    }
+
+    fn version_row<V: 'static>(
+        &self,
+        key: &ListKey,
+        panel: &ReleasePanel,
+        entry: &VersionEntry,
+        switch: Option<&Switch>,
+        motion: &Motion,
+        cx: &mut Context<V>,
+    ) -> Div {
+        let v = &entry.version;
+        let current = v.in_use == InUse::Fully;
+        let id = format!("{}-{}", panel.opened, v.version_key);
+        let badge = match (v.in_use, entry.availability) {
+            (InUse::Fully, _) => "Current",
+            (InUse::Partly, _) => "Partly in use",
+            (InUse::No, DiskAvailability::OnDisk) => "On disk",
+            (InUse::No, DiskAvailability::Checking) => "Checking",
+            (InUse::No, DiskAvailability::Missing) => "Removed",
+            (InUse::No, DiskAvailability::Unknown) => "Couldn't check",
+        };
+        let badge = motion.changing_text(format!("version-badge-{id}"), badge, |text| {
+            let (bg, fg) = match text.as_ref() {
+                "Current" | "Partly in use" => (0x7ad89a2e, SWITCHED),
+                "On disk" => (0xffffff1c, TEXT),
+                _ => (0xffffff14, MUTED),
+            };
+            div()
+                .flex_none()
+                .px_2()
+                .rounded_md()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .bg(rgba(bg))
+                .text_color(rgb(fg))
+                .child(text)
+        });
+        let small = |text: String| {
+            div()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(text)
+        };
+        let facts = version_facts(v);
+        let only_here = current && entry.availability == DiskAvailability::Missing;
+        let about = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w(px(0.0))
+                    .child(div().flex_none().child(badge))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .truncate()
+                            .child(v.release_title.clone()),
+                    ),
+            )
+            .children(v.torrent_title.clone().map(small))
+            .when(!facts.is_empty(), |d| d.child(small(facts)))
+            .when(only_here, |d| {
+                let only = small("Only in the library, not in the download folder".into());
+                d.child(motion.arriving(format!("version-only-{id}"), only))
+            });
+
+        let under_way = switch.filter(|switch| switch.ended.is_none());
+        let word = |text: &'static str, color| {
+            let word = div().text_sm().text_color(rgb(color)).child(text);
+            word.into_any_element()
+        };
+        let (action, state) = match (under_way, entry.availability) {
+            (Some(switch), _) if switch.version_key == v.version_key => {
+                (word("Switching…", MUTED), "switching")
+            }
+            _ if current => (word("Active", SWITCHED), "active"),
+            // One at a time.
+            (Some(_), _) => (div().into_any_element(), "waiting"),
+            (None, DiskAvailability::Checking) => (word("Checking…", MUTED), "checking"),
+            (None, DiskAvailability::Unknown) => (div().into_any_element(), "unknown"),
+            (None, DiskAvailability::OnDisk) => {
+                let used = |e: &VersionEntry| e.version.in_use != InUse::No;
+                let label = match panel.versions.iter().any(used) {
+                    true => "Switch",
+                    false => "Import",
+                };
+                let button =
+                    self.version_button("switch", label, key, v, cx, |releases, key, v, cx| {
+                        releases.switch_version(key, v, cx)
+                    });
+                (button, "on-disk")
+            }
+            (None, DiskAvailability::Missing) => {
+                let button =
+                    self.version_button("forget", "Forget", key, v, cx, |releases, key, v, cx| {
+                        releases.forget_version(key, v, cx)
+                    });
+                (button, "missing")
+            }
+        };
+        let action = motion.arriving(
+            format!("version-action-{id}-{state}"),
+            div().flex_none().child(action),
+        );
+        let gone = v.in_use == InUse::No && entry.availability == DiskAvailability::Missing;
+        div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .px_4()
+            .py_2p5()
+            .rounded_lg()
+            .bg(rgba(if current { 0x7ad89a14 } else { 0xffffff08 }))
+            .child(about.when(gone, |d| d.opacity(REJECTED_OPACITY)))
+            .child(action)
+    }
+
+    /// A button of a version's row, which does `act` with the version's key.
+    fn version_button<V: 'static>(
+        &self,
+        id: &str,
+        label: &'static str,
+        key: &ListKey,
+        version: &DownloadedVersion,
+        cx: &mut Context<V>,
+        act: fn(&mut Releases, ListKey, String, &mut Context<Releases>),
+    ) -> AnyElement {
+        let (releases, key) = (self.releases.clone(), key.clone());
+        let version = version.version_key.clone();
+        widgets::button(
+            SharedString::from(format!("{id}-version-{version}")),
+            label,
+            cx,
+            move |_, _, cx| {
+                let (key, version) = (key.clone(), version.clone());
+                releases.update(cx, |releases, cx| act(releases, key, version, cx));
+            },
+        )
+    }
+}
+
+fn version_facts(version: &DownloadedVersion) -> String {
+    let mut facts = Vec::new();
+    facts.extend(version.quality.clone());
+    if version.size > 0 {
+        facts.push(format_size(version.size));
+    }
+    if !version.languages.is_empty() {
+        facts.push(version.languages.join(", "));
+    }
+    if let Some(indexer) = version.indexer.as_deref() {
+        facts.push(order::short_indexer(indexer).to_string());
+    }
+    facts.join(" · ")
 }
 
 /// Where a release stands with the app.
@@ -624,6 +917,20 @@ impl OpenList<'_> {
         cx: &mut Context<V>,
     ) -> AnyElement {
         let pick = rank == Rank::Pick;
+        let matching_version = self
+            .panel
+            .versions
+            .iter()
+            .find(|e| e.version.matches_release(&release.title));
+        let version_badge = matching_version.and_then(|entry| {
+            if entry.version.in_use != InUse::No {
+                Some(("Current", 0x7ad89a2e, 0x7ad89a))
+            } else if entry.availability == DiskAvailability::OnDisk {
+                Some(("Downloaded", 0xffffff1c, TEXT))
+            } else {
+                None
+            }
+        });
         let rejections = release.rejections();
         let title = div()
             .flex()
@@ -639,6 +946,17 @@ impl OpenList<'_> {
                     .font_weight(FontWeight::SEMIBOLD)
                     .bg(rgb(ACCENT))
                     .child(format!("{}'s pick", self.app()))
+            }))
+            .children(version_badge.map(|(label, bg, fg)| {
+                div()
+                    .flex_none()
+                    .px_2()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(rgba(bg))
+                    .text_color(rgb(fg))
+                    .child(label)
             }))
             .child(self.release_title(release, layer, cx));
         let about = div()

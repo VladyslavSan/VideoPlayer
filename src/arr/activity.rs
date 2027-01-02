@@ -204,6 +204,8 @@ impl Event {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Recent {
     pub id: String,
+    pub series_id: Option<i64>,
+    pub movie_id: Option<i64>,
     pub subject: Subject,
     pub event: Event,
     /// Unix seconds.
@@ -287,8 +289,10 @@ pub(super) struct HistoryRecord {
     source_title: Option<String>,
     quality: Option<Value>,
     series: Option<SeriesRef>,
+    series_id: Option<i64>,
     episode: Option<EpisodeRef>,
     movie: Option<MovieRef>,
+    movie_id: Option<i64>,
 }
 
 /// "WEBDL-1080p", from a `quality` object (or its inner one).
@@ -416,6 +420,8 @@ pub(super) fn recent(
             .filter(|d| !d.is_empty())
             .unwrap_or_else(|| format!("history-{}", record.id));
         let release = record.source_title.clone().unwrap_or_default();
+        let series_id = record.series_id;
+        let movie_id = record.movie_id;
         let subject = subject(record.series, record.episode, record.movie, &release);
         if let Some(&line) = index.get(&id) {
             // An older event of the same download: its other episodes
@@ -423,6 +429,12 @@ pub(super) fn recent(
             if let Some(line) = line.and_then(|i| out.get_mut(i))
                 && line.event == event
             {
+                if line.series_id.is_none() {
+                    line.series_id = series_id;
+                }
+                if line.movie_id.is_none() {
+                    line.movie_id = movie_id;
+                }
                 line.subject.add_episodes(&subject);
             }
             continue;
@@ -437,6 +449,8 @@ pub(super) fn recent(
         index.insert(id.clone(), Some(out.len()));
         out.push(Recent {
             id,
+            series_id,
+            movie_id,
             subject,
             event,
             at,

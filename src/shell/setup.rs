@@ -44,7 +44,7 @@ impl Models {
         let db = profile.db.clone();
         let replacements = cx.new(|_| Replacements::new(connections.clone(), db.clone()));
         cx.observe(&replacements, |_, _, cx| cx.notify()).detach();
-        let releases = cx.new(|_| Releases::new(db.clone(), replacements.clone()));
+        let releases = cx.new(|_| Releases::new(db.clone(), replacements.clone(), library.clone()));
         cx.observe(&releases, |_, _, cx| cx.notify()).detach();
         let shows =
             cx.new(|cx| sonarr::Shows::new(connections.clone(), db.clone(), releases.clone(), cx));
@@ -83,7 +83,8 @@ impl Parts {
         } = &self.models;
         let (library, connections, downloads) =
             (library.clone(), connections.clone(), downloads.clone());
-        let page = cx.new(|_| downloads::Page::new(downloads, connections, library));
+        let motion = self.motion.clone();
+        let page = cx.new(|_| downloads::Page::new(downloads, connections, library, motion));
         cx.subscribe(&page, |this, _, event, cx| {
             this.on_downloads_page_event(event, cx)
         })

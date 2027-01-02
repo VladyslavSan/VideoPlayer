@@ -194,6 +194,31 @@ impl Drawing {
             season: number,
         };
         let mut buttons = Vec::new();
+        // Downloaded seasons — or seasons with remembered versions even when
+        // Sonarr currently has 0 files — can open Versions without searching.
+        let has_saved_versions = self.state.series(show).is_some_and(|(server, _)| {
+            matches!(
+                self.state.answers.get(show),
+                Some(Answer::Ready(found))
+                    if self.lists.has_versions(
+                        server,
+                        arr::Target::Season {
+                            series: found.series,
+                            season: number,
+                        },
+                    )
+            )
+        });
+        if season.downloaded > 0 || has_saved_versions || self.lists.is_viewing_versions(&list) {
+            let (shows, show) = (self.shows.clone(), show.to_string());
+            buttons.push(
+                self.lists
+                    .versions_button(&list, false, motion, cx, move |_, _, cx| {
+                        let show = show.clone();
+                        shows.update(cx, |shows, cx| shows.toggle_versions(show, number, cx));
+                    }),
+            );
+        }
         // Something to get, or downloaded episodes to replace; an open list
         // can always be closed again.
         let choosable = season.downloading == 0 && (season.missing > 0 || season.downloaded > 0);

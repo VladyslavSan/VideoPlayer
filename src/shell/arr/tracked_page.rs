@@ -126,6 +126,22 @@ impl Pages {
         list.iter().find(|t| t.id == id).cloned()
     }
 
+    /// Opens a tracked item's page and expands `season` when given (for Sonarr).
+    pub(in crate::shell) fn open_tracked_season(
+        &mut self,
+        app: Id,
+        id: i64,
+        season: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if app.kind == Kind::Sonarr
+            && let Some(season) = season.and_then(|s| u16::try_from(s).ok())
+        {
+            self.seasons.open_too(&tracked_show(app.server, id), season);
+        }
+        self.open_tracked(app, id, cx);
+    }
+
     /// Opens the page of something `app` tracks that the library lacks.
     pub(in crate::shell) fn open_tracked(&mut self, app: Id, id: i64, cx: &mut Context<Self>) {
         cx.emit(Event::TrackedOpened { app, id });
@@ -300,6 +316,26 @@ impl Pages {
             movie: item.id,
         };
         let downloaded = matches!(item.have, Have::Movie { file: true, .. });
+        let target = crate::arr::Target::Movie { movie: item.id };
+        let has_saved = self.releases.read(cx).has_versions(server, target);
+        let viewing_versions = crate::shell::releases::Drawing::of(&self.releases, cx)
+            .is_viewing_versions(&crate::shell::releases::ListKey::Movie {
+                server,
+                movie: item.id,
+            });
+        if downloaded || has_saved || viewing_versions {
+            let button = radarr::choosing::versions_button(
+                &self.movies,
+                &self.releases,
+                watch,
+                &item.title,
+                downloaded,
+                &self.motion,
+                cx,
+            );
+            let id = format!("tracked-versions-{server}-{}", item.id);
+            controls.push(self.motion.arriving(id, div().flex_none().child(button)));
+        }
         controls.push(radarr::choosing::choose_button(
             &self.movies,
             &self.releases,

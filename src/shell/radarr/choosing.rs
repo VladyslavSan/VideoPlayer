@@ -47,6 +47,36 @@ pub(in crate::shell) fn choose_button<V: 'static>(
     })
 }
 
+/// Versions, opening the movie's Downloaded Versions panel without searching
+/// indexers; or Hide Versions.
+pub(in crate::shell) fn versions_button<V: 'static>(
+    movies: &Entity<Movies>,
+    releases: &Entity<Releases>,
+    key: MovieKey,
+    title: &str,
+    file: bool,
+    motion: &Motion,
+    cx: &mut Context<V>,
+) -> AnyElement {
+    let lists = releases::Drawing::of(releases, cx);
+    let (movies, releases, title) = (movies.clone(), releases.clone(), title.to_string());
+    lists.versions_button(&list_key(key), true, motion, cx, move |_, _, cx| {
+        let Some(client) = movies.read(cx).radarr(key.server, cx) else {
+            return;
+        };
+        let source = Source {
+            client,
+            server: key.server,
+            target: Target::Movie { movie: key.movie },
+            title: title.clone(),
+            replaces: file,
+        };
+        releases.update(cx, |releases, cx| {
+            releases.toggle_versions(list_key(key), source, cx)
+        });
+    })
+}
+
 /// Under the movie's buttons: where replacing it is at, and its release
 /// list while open. Its height eases as they come and go.
 pub(in crate::shell) fn release_area<V: 'static>(

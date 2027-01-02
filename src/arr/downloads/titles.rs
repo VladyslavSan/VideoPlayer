@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use crate::arr::Subject;
+use crate::arr::{Kind, Subject};
 use crate::library::{Catalog, Item, Source};
 
 /// A title, as compared: letters and digits only, whole and without a
@@ -72,13 +72,56 @@ struct Movie {
     key: String,
 }
 
-/// Where a download's line leads in the library.
+/// Where a download's line leads in the library (or in Sonarr/Radarr when
+/// the item is not in Jellyfin).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     /// A show's page, at `season` when the download is of one season.
     Show { name: String, season: Option<u32> },
     /// The page of the movie with this item key.
     Movie { key: String },
+    /// The show's or movie's page in Sonarr/Radarr when Jellyfin doesn't have it.
+    Tracked {
+        server: i64,
+        kind: Kind,
+        id: i64,
+        season: Option<u32>,
+    },
+}
+
+/// Fallback target opening the Sonarr/Radarr tracked page when an item is
+/// absent from Jellyfin (for example, right after files were removed).
+pub fn tracked_target(
+    server: i64,
+    kind: Kind,
+    series_id: Option<i64>,
+    movie_id: Option<i64>,
+    subject: &Subject,
+) -> Option<Target> {
+    match kind {
+        Kind::Sonarr => {
+            let id = series_id?;
+            let season = match subject {
+                Subject::Episodes { episodes, .. } => {
+                    let first = episodes.first().map(|(s, ..)| *s);
+                    first.filter(|s| episodes.iter().all(|(n, ..)| n == s))
+                }
+                _ => None,
+            };
+            Some(Target::Tracked {
+                server,
+                kind,
+                id,
+                season,
+            })
+        }
+        Kind::Radarr => Some(Target::Tracked {
+            server,
+            kind,
+            id: movie_id?,
+            season: None,
+        }),
+    }
 }
 
 /// The library's show and movie titles, by server.
@@ -303,5 +346,55 @@ mod tests {
         let second = cache.index(&changed);
         assert!(!Rc::ptr_eq(&first, &second));
         assert!(Rc::ptr_eq(&second, &cache.index(&changed)));
+    }
+
+    #[test]
+    fn tracked_target_resolves_sonarr_and_radarr_fallbacks() {
+        let one_season = Subject::Episodes {
+            show: "Nippon Sangoku".into(),
+            year: Some(2026),
+            episodes: vec![(1, 1, None), (1, 2, None)],
+        };
+        assert_eq!(
+            tracked_target(2, Kind::Sonarr, Some(417), None, &one_season),
+            Some(Target::Tracked {
+                server: 2,
+                kind: Kind::Sonarr,
+                id: 417,
+                season: Some(1),
+            })
+        );
+        let multi_season = Subject::Episodes {
+            show: "Show".into(),
+            year: None,
+            episodes: vec![(1, 1, None), (2, 1, None)],
+        };
+        assert_eq!(
+            tracked_target(2, Kind::Sonarr, Some(10), None, &multi_season),
+            Some(Target::Tracked {
+                server: 2,
+                kind: Kind::Sonarr,
+                id: 10,
+                season: None,
+            })
+        );
+        assert_eq!(
+            tracked_target(2, Kind::Sonarr, None, None, &one_season),
+            None
+        );
+        let movie = Subject::Movie {
+            title: "Heat".into(),
+            year: Some(1995),
+        };
+        assert_eq!(
+            tracked_target(3, Kind::Radarr, None, Some(42), &movie),
+            Some(Target::Tracked {
+                server: 3,
+                kind: Kind::Radarr,
+                id: 42,
+                season: None,
+            })
+        );
+        assert_eq!(tracked_target(3, Kind::Radarr, None, None, &movie), None);
     }
 }

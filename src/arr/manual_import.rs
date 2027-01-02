@@ -3,12 +3,33 @@
 //! Cyrillic packs or bare-numbered anime folders).
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Client, Episode, Kind, encode};
+use super::{Client, Episode, Kind, Subject, Target, encode};
+
+/// How long an import may run before the app stops waiting for it.
+const COMMAND_MAX: Duration = Duration::from_secs(3 * 60 * 60);
+/// Answers missed in a row before the import counts as lost track of.
+const COMMAND_UNANSWERED: u32 = 20;
+
+/// "1 episode", "3 episodes".
+pub(super) fn episode_count(count: usize) -> String {
+    format!("{count} episode{}", if count == 1 { "" } else { "s" })
+}
+
+/// Deserializes JSON `null` as `T::default()` (Sonarr v4 can return `null`
+/// for list or integer fields on unparsed files).
+fn null_as_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// One candidate file returned by `GET /api/v3/manualimport`.
 #[derive(Debug, Clone, Deserialize)]
@@ -21,19 +42,19 @@ pub(super) struct ManualImportItem {
     pub name: Option<String>,
     #[serde(default)]
     pub folder_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub episodes: Vec<ManualImportEpisode>,
     #[serde(default)]
     pub quality: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub languages: Vec<Value>,
     #[serde(default)]
     pub release_group: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub indexer_flags: i64,
     #[serde(default)]
     pub release_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub rejections: Vec<Value>,
 }
 
@@ -120,6 +141,29 @@ impl ImportPlan {
         }
     }
 
+    /// Verifies no episode loses its file without getting a new one: a file
+    /// holding several episodes goes away as soon as one of them is imported.
+    pub fn check_keeps_episodes(
+        &self,
+        episodes: &[Episode],
+        season: u32,
+    ) -> std::result::Result<(), String> {
+        let here = || episodes.iter().filter(|e| e.season_number == season);
+        let replaced: HashSet<i64> = here()
+            .filter(|e| e.episode_file_id > 0 && self.episode_ids.contains(&e.id))
+            .map(|e| e.episode_file_id)
+            .collect();
+        match here()
+            .find(|e| replaced.contains(&e.episode_file_id) && !self.episode_ids.contains(&e.id))
+        {
+            Some(lost) => Err(format!(
+                "episode {} shares a file with one being replaced, and this download doesn't have it",
+                lost.episode_number
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// True when this plan imports a replacement for every episode currently
     /// owned by `old_here` in `season`. Refuses partial replacements so old
     /// files are never deleted for episodes the download doesn't cover.
@@ -158,6 +202,35 @@ impl Client {
         );
         if let Some(series_id) = series_id {
             path.push_str(&format!("&seriesId={series_id}"));
+        }
+        self.slow().get(&path)
+    }
+
+    /// Files Sonarr or Radarr sees for a download id and/or remote folder path.
+    ///
+    /// Upstream Sonarr and Radarr `ManualImportController.GetMediaFiles` ignore
+    /// `folder` whenever `seriesId`/`movieId` is supplied without `downloadId`
+    /// (returning existing library files instead), so target ids are only sent
+    /// when `download_id` is non-empty.
+    pub(super) fn manual_import_for(
+        &self,
+        download_id: Option<&str>,
+        folder: Option<&str>,
+        target: Target,
+    ) -> Result<Vec<ManualImportItem>> {
+        let mut path = "/manualimport?filterExistingFiles=false".to_string();
+        let has_dl = download_id.is_some_and(|s| !s.is_empty());
+        if let Some(dl) = download_id.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&downloadId={}", encode(dl)));
+        }
+        if let Some(dir) = folder.filter(|s| !s.is_empty()) {
+            path.push_str(&format!("&folder={}", encode(dir)));
+        }
+        if has_dl {
+            match target {
+                Target::Season { series, .. } => path.push_str(&format!("&seriesId={series}")),
+                Target::Movie { movie } => path.push_str(&format!("&movieId={movie}")),
+            }
         }
         self.slow().get(&path)
     }
@@ -238,24 +311,200 @@ impl Client {
             Ok(plan) => plan,
             Err(reason) => return Ok(Err(reason)),
         };
-        if let Err(reason) = plan.check_covers_old_files(old_here, &episodes, season) {
+        if let Err(reason) = plan
+            .check_covers_old_files(old_here, &episodes, season)
+            .and_then(|()| plan.check_keeps_episodes(&episodes, season))
+        {
             return Ok(Err(reason));
         }
         Ok(Ok(plan))
     }
 
-    /// Submits a validated `ManualImport` command to Sonarr.
-    pub fn run_manual_import(&self, files: &[Value]) -> Result<()> {
-        if self.kind != Kind::Sonarr {
-            bail!("ManualImport is only supported for Sonarr");
-        }
+    /// Submits a validated `ManualImport` command with the given `importMode`
+    /// (`"copy"`, `"move"`, or `"auto"`), returning the queued command id when present.
+    pub fn run_manual_import_with_mode(
+        &self,
+        files: &[Value],
+        import_mode: &str,
+    ) -> Result<Option<i64>> {
         let command = json!({
             "name": "ManualImport",
-            "importMode": "auto",
+            "importMode": import_mode,
             "files": files,
         });
-        let _: Value = self.request("POST", "/command", Some(&command))?;
+        let resp: Value = self.request("POST", "/command", Some(&command))?;
+        Ok(resp["id"].as_i64())
+    }
+
+    /// Submits a validated `ManualImport` command in `"copy"` mode (hardlinks
+    /// when enabled on the same filesystem and never moves files out of the
+    /// download client).
+    pub fn run_manual_import(&self, files: &[Value]) -> Result<()> {
+        let _ = self.run_manual_import_with_mode(files, "copy")?;
         Ok(())
+    }
+
+    /// Imports `files` over whatever `target` has now, waits for the app to
+    /// finish, and checks that everything in `episode_ids` (or the movie)
+    /// really got a new file.
+    ///
+    /// Nothing is deleted beforehand: Sonarr and Radarr replace each old file
+    /// themselves as its new one is imported, so a file that can't be read
+    /// (or an app that stops) never costs the ones not reached yet. The app
+    /// calls the command completed even when files in it failed, hence the
+    /// check.
+    pub(super) fn import_over(
+        &self,
+        target: Target,
+        files: &[Value],
+        episode_ids: &[i64],
+    ) -> Result<()> {
+        let app = self.kind.name();
+        let before = self.files(target)?;
+        if let Some(id) = self.run_manual_import_with_mode(files, "copy")? {
+            self.wait_for_command(id)?;
+        }
+        let Target::Season { series, season } = target else {
+            if self.files(target)?.iter().any(|id| !before.contains(id)) {
+                return Ok(());
+            }
+            bail!("{app} finished, but didn't import the movie. Its log says why.");
+        };
+        let episodes = self.episodes(series)?;
+        let wanted = || {
+            episodes
+                .iter()
+                .filter(|e| e.season_number == season && episode_ids.contains(&e.id))
+        };
+        let missed: Vec<&Episode> = wanted()
+            .filter(|e| !e.has_file || before.contains(&e.episode_file_id))
+            .collect();
+        if missed.is_empty() {
+            return Ok(());
+        }
+        let numbers = |has_file: bool| -> Vec<String> {
+            missed
+                .iter()
+                .filter(|e| e.has_file == has_file)
+                .map(|e| e.episode_number.to_string())
+                .collect()
+        };
+        let mut problem = format!(
+            "{app} only imported {} of {}.",
+            episode_ids.len() - missed.len(),
+            episode_count(episode_ids.len())
+        );
+        let (kept, gone) = (numbers(true), numbers(false));
+        if !kept.is_empty() {
+            problem += &format!(" Still the old file: {}.", kept.join(", "));
+        }
+        if !gone.is_empty() {
+            problem += &format!(" No file now: {}.", gone.join(", "));
+        }
+        bail!("{problem} {app}'s log says why.");
+    }
+
+    /// Imports a season's `plan` and checks that it got there, saying how
+    /// much that was.
+    pub fn import_plan(&self, target: Target, plan: &ImportPlan) -> Result<String> {
+        self.import_over(target, &plan.files, &plan.episode_ids)?;
+        Ok(episode_count(plan.mapped_episodes))
+    }
+
+    /// Imports a finished movie download over the file there is, or says why
+    /// it can't be.
+    pub fn replace_movie(
+        &self,
+        movie: i64,
+        download_id: &str,
+    ) -> Result<std::result::Result<(), String>> {
+        let target = Target::Movie { movie };
+        let items = self.manual_import_for(Some(download_id), None, target)?;
+        match plan_movie_import(&items, movie, Some(download_id), None) {
+            Ok(file) => self.import_over(target, &[file], &[]).map(Ok),
+            Err(reason) => Ok(Err(reason)),
+        }
+    }
+
+    /// The files a season has of the episodes a download is of.
+    pub fn files_of_episodes(
+        &self,
+        series: i64,
+        season: u32,
+        subject: &Subject,
+    ) -> Result<Vec<i64>> {
+        let Subject::Episodes { episodes: of, .. } = subject else {
+            return Ok(Vec::new());
+        };
+        let mut files: Vec<i64> = self
+            .episodes(series)?
+            .iter()
+            .filter(|e| e.season_number == season && e.episode_file_id > 0)
+            .filter(|e| {
+                of.iter()
+                    .any(|(s, n, _)| (*s, *n) == (season, e.episode_number))
+            })
+            .map(|e| e.episode_file_id)
+            .collect();
+        files.sort_unstable();
+        files.dedup();
+        Ok(files)
+    }
+
+    /// Waits until the command has finished, however long the app needs: a
+    /// season copied between disks takes many minutes.
+    pub fn wait_for_command(&self, id: i64) -> Result<()> {
+        self.wait_for_command_with(id, Duration::from_millis(500), COMMAND_MAX)
+    }
+
+    pub(super) fn wait_for_command_with(
+        &self,
+        id: i64,
+        poll: Duration,
+        timeout: Duration,
+    ) -> Result<()> {
+        let app = self.kind.name();
+        let start = Instant::now();
+        let path = format!("/command/{id}");
+        let mut unanswered = 0;
+        loop {
+            match self.get::<Value>(&path) {
+                Ok(command) => {
+                    unanswered = 0;
+                    match command["status"].as_str().unwrap_or("") {
+                        "completed" => return Ok(()),
+                        status @ ("failed" | "aborted" | "cancelled" | "orphaned") => {
+                            let detail = command["message"]
+                                .as_str()
+                                .or_else(|| command["exception"].as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or("its log says why");
+                            bail!("{app}'s import {status}: {detail}");
+                        }
+                        _ => {}
+                    }
+                }
+                // One missed answer doesn't mean the import stopped.
+                Err(e) => {
+                    unanswered += 1;
+                    if unanswered >= COMMAND_UNANSWERED {
+                        return Err(e.context(format!(
+                            "{app} stopped answering; the import may still be running"
+                        )));
+                    }
+                }
+            }
+            if start.elapsed() >= timeout {
+                bail!("{app} is still importing; look at its Activity later.");
+            }
+            // Quick at first, for a hardlinked import; then easy on the app.
+            let pause = if start.elapsed() < Duration::from_secs(30) {
+                poll
+            } else {
+                poll * 4
+            };
+            std::thread::sleep(pause);
+        }
     }
 
     /// Attempts to map and submit an unmapped Sonarr download once.
@@ -465,8 +714,10 @@ pub(super) fn plan_manual_import_explained(
             "quality": quality,
             "languages": item.languages,
             "indexerFlags": item.indexer_flags,
-            "downloadId": download_id,
         });
+        if !download_id.is_empty() {
+            entry["downloadId"] = json!(download_id);
+        }
         if let Some(group) = item.release_group.as_deref().filter(|g| !g.is_empty()) {
             entry["releaseGroup"] = json!(group);
         }
@@ -485,9 +736,65 @@ pub(super) fn plan_manual_import_explained(
     })
 }
 
+/// The `ManualImport` file entry for a movie's download, or why there isn't
+/// a safe one: exactly one video that isn't an extra, refused (if at all)
+/// only for the file there is.
+pub(super) fn plan_movie_import(
+    items: &[ManualImportItem],
+    movie: i64,
+    download_id: Option<&str>,
+    folder_name: Option<&str>,
+) -> std::result::Result<Value, String> {
+    let videos: Vec<&ManualImportItem> = match items {
+        [only] => vec![only],
+        _ => items
+            .iter()
+            .filter(|item| !(is_extra_dir(item) || is_extra_filename(item)))
+            .collect(),
+    };
+    let [item] = videos[..] else {
+        return Err(match videos.len() {
+            0 => "no importable video file found in the download".into(),
+            n => format!("the download has {n} videos, and it's unclear which is the movie"),
+        });
+    };
+    if let Some(reason) = first_blocking_rejection(item, true) {
+        return Err(if reason.is_empty() {
+            "rejected by Radarr".into()
+        } else {
+            format!("rejected by Radarr ({reason})")
+        });
+    }
+    let quality = item
+        .quality
+        .as_ref()
+        .ok_or_else(|| "Radarr couldn't determine video quality".to_string())?;
+    let non_empty = |text: &Option<String>| text.clone().filter(|t| !t.is_empty());
+    let mut entry = json!({
+        "path": item.path,
+        "folderName": non_empty(&item.folder_name)
+            .or_else(|| folder_name.map(String::from))
+            .unwrap_or_default(),
+        "movieId": movie,
+        "quality": quality,
+        "languages": item.languages,
+        "indexerFlags": item.indexer_flags,
+    });
+    if let Some(group) = non_empty(&item.release_group) {
+        entry["releaseGroup"] = json!(group);
+    }
+    if let Some(download_id) = download_id.filter(|id| !id.is_empty()) {
+        entry["downloadId"] = json!(download_id);
+    }
+    Ok(entry)
+}
+
 /// Returns the first rejection text on `item` that is NOT on our whitelist of
 /// safe, ignorable parse/mapping (or, when `allow_existing`, replacement) rejections.
-fn first_blocking_rejection(item: &ManualImportItem, allow_existing: bool) -> Option<String> {
+pub(super) fn first_blocking_rejection(
+    item: &ManualImportItem,
+    allow_existing: bool,
+) -> Option<String> {
     item.rejections.iter().find_map(|r| {
         let raw = r
             .as_str()
@@ -505,8 +812,11 @@ fn is_ignorable_rejection(text: &str, allow_existing: bool) -> bool {
         return false;
     }
     let parse_rejection = text.contains("unknown series")
+        || text.contains("unknown movie")
         || text.contains("unable to parse")
         || text.contains("unable to identify")
+        // What Sonarr says of any file whose name it can't read.
+        || text.contains("invalid season or episode")
         || (text.contains("episode")
             && (text.contains("missing")
                 || text.contains("not found")
@@ -530,7 +840,7 @@ fn is_ignorable_rejection(text: &str, allow_existing: bool) -> bool {
     false
 }
 
-fn file_label(item: &ManualImportItem) -> &str {
+pub(super) fn file_label(item: &ManualImportItem) -> &str {
     item.relative_path
         .as_deref()
         .or(item.name.as_deref())
@@ -538,7 +848,7 @@ fn file_label(item: &ManualImportItem) -> &str {
 }
 
 /// True when any parent directory of `item` indicates extras/specials/samples.
-fn is_extra_dir(item: &ManualImportItem) -> bool {
+pub(super) fn is_extra_dir(item: &ManualImportItem) -> bool {
     const EXTRA_DIRS: &[&str] = &[
         "sample",
         "samples",
@@ -580,7 +890,7 @@ fn is_extra_dir(item: &ManualImportItem) -> bool {
 /// True for unambiguous extra filenames (never matches generic episode-title
 /// words like "ending", "opening", "special", "extra", "bonus", "preview",
 /// "teaser", "recap", or bare "op"/"ed"/"sp").
-fn is_extra_filename(item: &ManualImportItem) -> bool {
+pub(super) fn is_extra_filename(item: &ManualImportItem) -> bool {
     const EXTRA_FILE_TOKENS: &[&str] = &[
         "sample",
         "samples",
@@ -1272,7 +1582,7 @@ mod tests {
         assert!(seen[2].0.starts_with("POST /api/v3/command "));
         let payload: Value = serde_json::from_str(&seen[2].1).unwrap();
         assert_eq!(payload["name"], "ManualImport");
-        assert_eq!(payload["importMode"], "auto");
+        assert_eq!(payload["importMode"], "copy");
         assert_eq!(payload["files"].as_array().unwrap().len(), 2);
         assert_eq!(payload["files"][0]["episodeIds"], json!([101]));
         assert_eq!(payload["files"][1]["episodeIds"], json!([102]));
@@ -1303,6 +1613,41 @@ mod tests {
         let mut upgrade = item("/d/1.mkv", "Show.S01E01.mkv");
         upgrade.rejections = vec![json!({"reason": "Not a quality revision upgrade"})];
         assert!(plan_manual_import(&[upgrade], 5, 1, &episodes, "DL", true).is_some());
+    }
+
+    #[test]
+    fn imports_files_whose_names_sonarr_cannot_read() {
+        let episodes: Vec<Episode> = (1..=3)
+            .map(|n| episode(i64::from(n), 1, n, None, false))
+            .collect();
+        let items: Vec<ManualImportItem> = (1..=3)
+            .map(|n| {
+                let mut item = item(&format!("/d/{n}.mkv"), &format!("0{n}.mkv"));
+                item.rejections = vec![json!({"reason": "Invalid season or episode"})];
+                item
+            })
+            .collect();
+        let plan = plan_manual_import(&items, 5, 1, &episodes, "DL", false).unwrap();
+        assert_eq!(plan.episode_ids, [1, 2, 3]);
+    }
+
+    #[test]
+    fn a_shared_file_is_only_replaced_whole() {
+        let mut episodes: Vec<Episode> = (1..=3)
+            .map(|n| episode(i64::from(n), 1, n, None, true))
+            .collect();
+        // Episodes 1 and 2 are one file.
+        for (episode, file) in episodes.iter_mut().zip([10, 10, 11]) {
+            episode.episode_file_id = file;
+        }
+        let plan = |ids: &[i64]| ImportPlan {
+            files: Vec::new(),
+            mapped_episodes: ids.len(),
+            episode_ids: ids.to_vec(),
+        };
+        assert!(plan(&[3]).check_keeps_episodes(&episodes, 1).is_ok());
+        assert!(plan(&[1, 2]).check_keeps_episodes(&episodes, 1).is_ok());
+        assert!(plan(&[1]).check_keeps_episodes(&episodes, 1).is_err());
     }
 
     #[test]
@@ -1429,5 +1774,80 @@ mod tests {
         // "Show Part 2.mkv" must never map to episode 2.
         let part_two = vec![item("/d/p2.mkv", "Show Part 2.mkv")];
         assert!(plan_manual_import(&part_two, 5, 1, &s1, "DL", true).is_none());
+    }
+
+    #[test]
+    fn deserializes_null_episodes_and_languages_from_sonarr() {
+        let raw = r#"{
+            "path": "/data/downloads/complete/tv-sonarr/Три нації [РГ]/01.mkv",
+            "relativePath": "01.mkv",
+            "folderName": "Три нації [РГ]",
+            "episodes": null,
+            "quality": {"quality": {"id": 15, "name": "WEBRip-1080p"}},
+            "languages": null,
+            "indexerFlags": null,
+            "rejections": null
+        }"#;
+        let parsed: ManualImportItem = serde_json::from_str(raw).unwrap();
+        assert!(parsed.episodes.is_empty());
+        assert!(parsed.languages.is_empty());
+        assert_eq!(parsed.indexer_flags, 0);
+        assert!(parsed.rejections.is_empty());
+    }
+
+    #[test]
+    fn manual_import_for_omits_target_id_on_folder_queries() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = lines.clone();
+        let handle = thread::spawn(move || {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                seen.lock()
+                    .unwrap()
+                    .push(req.lines().next().unwrap_or("").to_string());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+                );
+            }
+        });
+
+        let season = Target::Season {
+            series: 417,
+            season: 1,
+        };
+        let movie = Target::Movie { movie: 42 };
+        let sonarr = Client::new(Kind::Sonarr, &format!("http://{addr}"), "k");
+        let radarr = Client::new(Kind::Radarr, &format!("http://{addr}"), "k");
+        let _ = sonarr.manual_import_for(None, Some("/data/downloads/show"), season);
+        let _ = sonarr.manual_import_for(Some("DL1"), None, season);
+        let _ = radarr.manual_import_for(None, Some("/data/downloads/movie"), movie);
+        let _ = radarr.manual_import_for(Some("DL2"), None, movie);
+        handle.join().unwrap();
+
+        let lines = lines.lock().unwrap();
+        assert!(lines[0].contains("folder="), "{}", lines[0]);
+        assert!(!lines[0].contains("seriesId="), "{}", lines[0]);
+        assert!(
+            lines[1].contains("downloadId=DL1") && lines[1].contains("seriesId=417"),
+            "{}",
+            lines[1]
+        );
+        assert!(lines[2].contains("folder="), "{}", lines[2]);
+        assert!(!lines[2].contains("movieId="), "{}", lines[2]);
+        assert!(
+            lines[3].contains("downloadId=DL2") && lines[3].contains("movieId=42"),
+            "{}",
+            lines[3]
+        );
     }
 }

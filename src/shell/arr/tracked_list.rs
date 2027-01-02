@@ -323,7 +323,7 @@ impl Pages {
         let body = if !query.is_empty() {
             sections(self.add_results(app, &query, cx), content_scroll)
         } else if self.lists.tab == Tab::Activity {
-            let activity = Activity::of(&self.downloads, cx);
+            let activity = Activity::of(&self.downloads, &self.motion, cx);
             sections(
                 activity.app_sections(app, cx, Self::open_target),
                 content_scroll,

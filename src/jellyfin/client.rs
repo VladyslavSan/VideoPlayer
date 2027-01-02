@@ -226,6 +226,16 @@ impl Client {
         Ok(auth)
     }
 
+    /// Asks Jellyfin to scan its libraries for new, replaced, or removed files.
+    pub fn refresh_library(&self) -> Result<()> {
+        let response = self
+            .agent
+            .post(&self.url("/Library/Refresh"))
+            .header("Authorization", &self.authorization())
+            .send_empty()?;
+        Self::check(&response, "Refreshing library")
+    }
+
     pub fn logout(&self) -> Result<()> {
         let response = self
             .agent
@@ -856,6 +866,37 @@ mod tests {
         assert_eq!(
             clean.stream_header().as_deref(),
             Some(r#"Authorization: MediaBrowser Token="deadbeef01234567""#)
+        );
+    }
+
+    #[test]
+    fn refresh_library_posts_with_authorization_header() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            req
+        });
+        let mut client = Client::new(&format!("http://{addr}"), "dev-refresh");
+        client.token = Some("tok-123".into());
+        client.refresh_library().unwrap();
+        let req = handle.join().unwrap();
+        assert!(req.starts_with("POST /Library/Refresh "), "{req}");
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("authorization: mediabrowser")
+                && req.contains("tok-123"),
+            "{req}"
         );
     }
 

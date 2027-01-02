@@ -11,6 +11,7 @@ use super::{
     ChosenTrack, Item, MIN_RESUME_SECONDS, Source, SubtitlePref, SubtitleTuning, TrackPrefs,
     WATCHED_FRACTION,
 };
+use crate::arr::{DownloadedVersion, InUse, Target};
 use crate::jellyfin::Server;
 
 const SCHEMA: &str = "
@@ -59,6 +60,36 @@ CREATE TABLE IF NOT EXISTS subtitle_tuning (
     scope TEXT PRIMARY KEY,
     delay REAL NOT NULL,
     scale REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS downloaded_versions (
+    id INTEGER PRIMARY KEY,
+    server INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    version_key TEXT NOT NULL,
+    download_id TEXT,
+    release_title TEXT NOT NULL,
+    torrent_title TEXT,
+    folder_path TEXT,
+    file_paths TEXT NOT NULL DEFAULT '[]',
+    indexer TEXT,
+    quality TEXT,
+    languages TEXT NOT NULL DEFAULT '[]',
+    size INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL,
+    last_used INTEGER NOT NULL,
+    -- 0: not in the library, 1: all of it is, 2: some of it is.
+    is_current INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (server, target, version_key)
+);
+CREATE INDEX IF NOT EXISTS downloaded_versions_target ON downloaded_versions(server, target);
+-- Versions the viewer took off the list, and when: the apps' histories still
+-- have them.
+CREATE TABLE IF NOT EXISTS forgotten_versions (
+    server INTEGER NOT NULL,
+    target TEXT NOT NULL,
+    version_key TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (server, target, version_key)
 );
 ";
 
@@ -520,6 +551,326 @@ impl Db {
         )?;
         Ok(id)
     }
+
+    /// Remembered downloaded versions for a server's movie or show season,
+    /// current first, then most recently used.
+    pub fn downloaded_versions(
+        &self,
+        server: i64,
+        target: Target,
+    ) -> Result<Vec<DownloadedVersion>> {
+        let target_key = target_db_key(target);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, server, version_key, download_id, release_title, torrent_title,
+                    folder_path, file_paths, indexer, quality, languages, size,
+                    first_seen, last_used, is_current
+             FROM downloaded_versions
+             WHERE server = ?1 AND target = ?2
+             ORDER BY CASE is_current WHEN 0 THEN 2 ELSE is_current - 1 END,
+                      last_used DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![server, target_key], |r| version_from_row(r, target))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Saves or merges a downloaded version record for `(server, target)`.
+    /// Merges by exact `version_key`, case-insensitive `download_id`, or an
+    /// existing `rel:...` entry without a `download_id` whose title matches.
+    pub fn upsert_downloaded_version(&self, version: &DownloadedVersion) -> Result<i64> {
+        let target_key = target_db_key(version.target);
+        let existing = self.downloaded_versions(version.server, version.target)?;
+        let dl_lower = version
+            .download_id
+            .as_deref()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+        let matched = existing
+            .iter()
+            .find(|e| e.version_key == version.version_key)
+            .or_else(|| {
+                let dl = dl_lower.as_deref()?;
+                existing.iter().find(|e| {
+                    e.download_id
+                        .as_deref()
+                        .is_some_and(|ed| ed.trim().eq_ignore_ascii_case(dl))
+                })
+            })
+            .or_else(|| {
+                existing.iter().find(|e| {
+                    e.version_key.starts_with("rel:")
+                        && e.download_id.is_none()
+                        && (e.matches_release(&version.release_title)
+                            || version
+                                .torrent_title
+                                .as_deref()
+                                .is_some_and(|t| e.matches_release(t)))
+                })
+            });
+
+        if let Some(old) = matched {
+            let new_dl =
+                non_empty_opt(&version.download_id).or_else(|| non_empty_opt(&old.download_id));
+            let new_key = if let Some(dl) = new_dl.as_deref() {
+                format!("dl:{}", dl.to_ascii_lowercase())
+            } else {
+                old.version_key.clone()
+            };
+            let release_title = if !version.release_title.trim().is_empty() {
+                version.release_title.clone()
+            } else {
+                old.release_title.clone()
+            };
+            // Once its files are known, so is what it's called inside.
+            let torrent_title = non_empty_opt(&version.torrent_title)
+                .or_else(|| {
+                    let named = !version.file_paths.is_empty();
+                    non_empty_opt(&old.torrent_title).filter(|_| !named)
+                })
+                .filter(|t| t != &release_title);
+            let folder_path =
+                non_empty_opt(&version.folder_path).or_else(|| non_empty_opt(&old.folder_path));
+            let file_paths = if !version.file_paths.is_empty() {
+                version.file_paths.clone()
+            } else {
+                old.file_paths.clone()
+            };
+            let indexer = non_empty_opt(&version.indexer).or_else(|| non_empty_opt(&old.indexer));
+            let quality = non_empty_opt(&version.quality).or_else(|| non_empty_opt(&old.quality));
+            let languages = if !version.languages.is_empty() {
+                version.languages.clone()
+            } else {
+                old.languages.clone()
+            };
+            let size = if version.size > 0 {
+                version.size
+            } else {
+                old.size
+            };
+            let first_seen = old.first_seen.min(version.first_seen);
+            let last_used = old.last_used.max(version.last_used);
+            let in_use = match version.in_use {
+                InUse::No => old.in_use,
+                in_use => in_use,
+            };
+            self.conn.execute(
+                "UPDATE downloaded_versions
+                 SET version_key = ?1, download_id = ?2, release_title = ?3, torrent_title = ?4,
+                     folder_path = ?5, file_paths = ?6, indexer = ?7, quality = ?8,
+                     languages = ?9, size = ?10, first_seen = ?11, last_used = ?12, is_current = ?13
+                 WHERE id = ?14",
+                params![
+                    new_key,
+                    new_dl,
+                    release_title,
+                    torrent_title,
+                    folder_path,
+                    serde_json::to_string(&file_paths)?,
+                    indexer,
+                    quality,
+                    serde_json::to_string(&languages)?,
+                    size as i64,
+                    first_seen,
+                    last_used,
+                    in_use_value(in_use),
+                    old.id,
+                ],
+            )?;
+            Ok(old.id)
+        } else {
+            self.conn.execute(
+                "INSERT INTO downloaded_versions
+                 (server, target, version_key, download_id, release_title, torrent_title,
+                  folder_path, file_paths, indexer, quality, languages, size,
+                  first_seen, last_used, is_current)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                params![
+                    version.server,
+                    target_key,
+                    version.version_key,
+                    non_empty_opt(&version.download_id),
+                    version.release_title,
+                    non_empty_opt(&version.torrent_title),
+                    non_empty_opt(&version.folder_path),
+                    serde_json::to_string(&version.file_paths)?,
+                    non_empty_opt(&version.indexer),
+                    non_empty_opt(&version.quality),
+                    serde_json::to_string(&version.languages)?,
+                    version.size as i64,
+                    version.first_seen,
+                    version.last_used,
+                    in_use_value(version.in_use),
+                ],
+            )?;
+            Ok(self.conn.last_insert_rowid())
+        }
+    }
+
+    /// All `(server, target)` pairs that currently have saved version rows.
+    pub fn downloaded_version_targets(&self) -> Result<HashSet<(i64, Target)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT server, target FROM downloaded_versions")?;
+        let rows = stmt.query_map([], |r| {
+            let server: i64 = r.get(0)?;
+            let raw: String = r.get(1)?;
+            Ok((server, raw))
+        })?;
+        let mut out = HashSet::new();
+        for row in rows {
+            let (server, raw) = row?;
+            if let Some(target) = parse_target_db_key(&raw) {
+                out.insert((server, target));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Takes in what the app's history says now: which versions there are,
+    /// and which are in the library. Ones it no longer knows of stay.
+    pub fn sync_downloaded_versions(
+        &self,
+        server: i64,
+        target: Target,
+        found: &[DownloadedVersion],
+    ) -> Result<()> {
+        let target_key = target_db_key(target);
+        self.transaction(|db| {
+            db.conn.execute(
+                "UPDATE downloaded_versions SET is_current = 0 WHERE server = ?1 AND target = ?2",
+                params![server, target_key],
+            )?;
+            for version in found {
+                let forgotten: Option<i64> = db
+                    .conn
+                    .query_row(
+                        "SELECT at FROM forgotten_versions
+                         WHERE server = ?1 AND target = ?2 AND version_key = ?3",
+                        params![server, target_key, version.version_key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                // Unless it was downloaded or imported again since.
+                let stays_away = forgotten.is_some_and(|at| version.last_used <= at);
+                if !stays_away || version.in_use != InUse::No {
+                    db.upsert_downloaded_version(version)?;
+                }
+            }
+            db.drop_split_versions(server, target)
+        })
+    }
+
+    /// Switching back to a version used to list each of its files as another
+    /// version: drops those, whose files are all of a tracked download.
+    fn drop_split_versions(&self, server: i64, target: Target) -> Result<()> {
+        let versions = self.downloaded_versions(server, target)?;
+        for version in &versions {
+            let split = version.download_id.is_none()
+                && version.in_use == InUse::No
+                && !version.file_paths.is_empty()
+                && versions.iter().any(|whole| {
+                    whole.download_id.is_some()
+                        && (version.file_paths.iter()).all(|f| whole.file_paths.contains(f))
+                });
+            if split {
+                self.conn.execute(
+                    "DELETE FROM downloaded_versions WHERE id = ?1",
+                    [version.id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes a version off the list, where it stays off unless it's used
+    /// again after `now`.
+    pub fn forget_downloaded_version(
+        &self,
+        server: i64,
+        target: Target,
+        version_key: &str,
+        now: i64,
+    ) -> Result<()> {
+        let target_key = target_db_key(target);
+        self.transaction(|db| {
+            db.conn.execute(
+                "DELETE FROM downloaded_versions
+                 WHERE server = ?1 AND target = ?2 AND version_key = ?3",
+                params![server, target_key, version_key],
+            )?;
+            db.conn.execute(
+                "INSERT OR REPLACE INTO forgotten_versions (server, target, version_key, at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![server, target_key, version_key, now],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn in_use_value(in_use: InUse) -> i64 {
+    match in_use {
+        InUse::No => 0,
+        InUse::Fully => 1,
+        InUse::Partly => 2,
+    }
+}
+
+fn target_db_key(target: Target) -> String {
+    match target {
+        Target::Movie { movie } => format!("movie:{movie}"),
+        Target::Season { series, season } => format!("season:{series}:{season}"),
+    }
+}
+
+fn parse_target_db_key(raw: &str) -> Option<Target> {
+    if let Some(id) = raw.strip_prefix("movie:") {
+        return Some(Target::Movie {
+            movie: id.parse().ok()?,
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("season:") {
+        let (series, season) = rest.split_once(':')?;
+        return Some(Target::Season {
+            series: series.parse().ok()?,
+            season: season.parse().ok()?,
+        });
+    }
+    None
+}
+
+fn non_empty_opt(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn version_from_row(r: &Row, target: Target) -> rusqlite::Result<DownloadedVersion> {
+    let file_paths_json: String = r.get(7)?;
+    let languages_json: String = r.get(10)?;
+    Ok(DownloadedVersion {
+        id: r.get(0)?,
+        server: r.get(1)?,
+        target,
+        version_key: r.get(2)?,
+        download_id: r.get(3)?,
+        release_title: r.get(4)?,
+        torrent_title: r.get(5)?,
+        folder_path: r.get(6)?,
+        file_paths: serde_json::from_str(&file_paths_json).unwrap_or_default(),
+        indexer: r.get(8)?,
+        quality: r.get(9)?,
+        languages: serde_json::from_str(&languages_json).unwrap_or_default(),
+        size: r.get::<_, i64>(11)?.max(0) as u64,
+        first_seen: r.get(12)?,
+        last_used: r.get(13)?,
+        in_use: match r.get::<_, i64>(14)? {
+            0 => InUse::No,
+            2 => InUse::Partly,
+            _ => InUse::Fully,
+        },
+    })
 }
 
 fn item_from_row(r: &Row) -> rusqlite::Result<Item> {
@@ -904,6 +1255,120 @@ mod tests {
         writer.join().unwrap()?;
         assert_eq!(db1.setting("k1")?.as_deref(), Some("v1"));
         assert_eq!(db1.setting("k2")?.as_deref(), Some("v2"));
+        Ok(())
+    }
+
+    #[test]
+    fn downloaded_versions_upsert_merge_current_and_delete() -> Result<()> {
+        let db = Db::open_in_memory()?;
+        let target = Target::Season {
+            series: 417,
+            season: 1,
+        };
+        let grabbed = DownloadedVersion {
+            id: 0,
+            server: 1,
+            target,
+            version_key: DownloadedVersion::make_version_key(None, "Nippon Sangoku (S1)", None),
+            download_id: None,
+            release_title: "Nippon Sangoku (S1)".into(),
+            torrent_title: None,
+            folder_path: None,
+            file_paths: Vec::new(),
+            indexer: Some("Toloka.to".into()),
+            quality: Some("WEBRip-1080p".into()),
+            languages: vec!["Ukrainian".into()],
+            size: 6_300_000_000,
+            first_seen: 100,
+            last_used: 100,
+            in_use: InUse::No,
+        };
+        let id = db.upsert_downloaded_version(&grabbed)?;
+
+        // Once Sonarr reports a download_id and Cyrillic torrent name, it
+        // merges into the existing rel: row instead of creating a duplicate.
+        let imported = DownloadedVersion {
+            id: 0,
+            server: 1,
+            target,
+            version_key: DownloadedVersion::make_version_key(
+                Some("ABC123"),
+                "Nippon Sangoku (S1)",
+                None,
+            ),
+            download_id: Some("ABC123".into()),
+            release_title: "Nippon Sangoku (S1)".into(),
+            torrent_title: Some("Три нації багряного сонця".into()),
+            folder_path: Some("/data/torrents/nippon".into()),
+            file_paths: vec!["/data/torrents/nippon/01.mkv".into()],
+            indexer: None,
+            quality: None,
+            languages: Vec::new(),
+            size: 0,
+            first_seen: 200,
+            last_used: 250,
+            in_use: InUse::No,
+        };
+        assert_eq!(db.upsert_downloaded_version(&imported)?, id);
+
+        let other = DownloadedVersion {
+            id: 0,
+            server: 1,
+            target,
+            version_key: "dl:old999".into(),
+            download_id: Some("OLD999".into()),
+            release_title: "Nippon Sangoku English".into(),
+            torrent_title: None,
+            folder_path: Some("/data/torrents/old".into()),
+            file_paths: vec!["/data/torrents/old/01.mkv".into()],
+            indexer: Some("Nyaa".into()),
+            quality: Some("WEB-DL-1080p".into()),
+            languages: vec!["Japanese".into()],
+            size: 8_000_000_000,
+            first_seen: 50,
+            last_used: 50,
+            in_use: InUse::Fully,
+        };
+        db.upsert_downloaded_version(&other)?;
+
+        let targets = db.downloaded_version_targets()?;
+        assert!(targets.contains(&(1, target)));
+        let list = db.downloaded_versions(1, target)?;
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].version_key, "dl:old999");
+        assert_eq!(list[0].in_use, InUse::Fully);
+        assert_eq!(list[1].version_key, "dl:abc123");
+        assert_eq!(list[1].indexer.as_deref(), Some("Toloka.to"));
+        assert_eq!(list[1].size, 6_300_000_000);
+        assert_eq!((list[1].first_seen, list[1].last_used), (100, 250));
+
+        // The library has the other one now, and a file of it that an
+        // earlier build took for a version of its own goes.
+        let split = DownloadedVersion {
+            version_key: "rel:01".into(),
+            download_id: None,
+            release_title: "01".into(),
+            torrent_title: None,
+            ..imported.clone()
+        };
+        db.upsert_downloaded_version(&split)?;
+        let now_used = DownloadedVersion {
+            in_use: InUse::Partly,
+            ..imported
+        };
+        db.sync_downloaded_versions(1, target, &[now_used])?;
+        let list = db.downloaded_versions(1, target)?;
+        let in_use: Vec<_> = (list.iter())
+            .map(|v| (v.version_key.as_str(), v.in_use))
+            .collect();
+        assert_eq!(
+            in_use,
+            [("dl:abc123", InUse::Partly), ("dl:old999", InUse::No)]
+        );
+
+        db.forget_downloaded_version(1, target, "dl:old999", 400)?;
+        db.sync_downloaded_versions(1, target, &[])?;
+        assert_eq!(db.downloaded_versions(1, target)?.len(), 1);
         Ok(())
     }
 }

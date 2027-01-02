@@ -249,6 +249,8 @@ mod tests {
     fn recent(id: &str, at: i64) -> Recent {
         Recent {
             id: id.into(),
+            series_id: None,
+            movie_id: None,
             subject: Subject::Unknown(id.into()),
             event: Event::Imported,
             at,

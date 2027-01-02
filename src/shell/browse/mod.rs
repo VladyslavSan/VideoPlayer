@@ -269,6 +269,7 @@ impl Pages {
                 }
             }
             Target::Movie { key } => self.open_details(key.clone(), cx),
+            Target::Tracked { .. } => {}
         }
     }
 

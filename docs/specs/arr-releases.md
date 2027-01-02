@@ -21,7 +21,7 @@ VideoPlayer sits in front of upstream Sonarr and Radarr instances that we do not
 - On a manual-override `404` (`is_manual_override_404`, matching `"will need to be manually provided"`), VideoPlayer transparently:
   1. Fetches the season's episode IDs via `GET /api/v3/episode?seriesId=<id>` (Sonarr) — or uses `movieId` (Radarr). For Sonarr seasons, `override_season_episode_ids` sends:
      - Only the explicitly parsed episode ID(s) when `release.title` carries explicit markers (e.g. `S01E02`, `Серія 02`).
-     - All episode IDs in `season` **only** when `release.full_season` is `true` or the title explicitly marks a season pack (`(S1)`, `S01`, `Season 1`, `Сезон 1`, `complete`, `season pack`, `full season`, or an explicit range like `01-12`).
+     - All episode IDs in `season` **only** when `release.full_season` is `true` or the title explicitly marks a season pack (`(S1)`, `S01`, `Season 1`, `Сезон 1`, `complete`, `season pack`, `full season`, or an explicit range like `01-12`), and no episode is counted: `S2 - 05` is the fifth only, `1-5 з 12` the first five, `12 з 12` all of them (`numbered_episodes`).
      - Empty (failing with Sonarr's original error) for wrong-season titles or ambiguous non-pack releases so a single episode is never grabbed as a whole season.
   2. Builds the override payload via `override_grab_body` (`shouldOverride: true`, target ID(s), and the release's `quality` and `languages`).
   3. Logs the override retry to `app.log` and retries `POST /api/v3/release` once.

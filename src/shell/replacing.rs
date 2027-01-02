@@ -226,11 +226,13 @@ impl Replacements {
                 None
             }
             ReplaceStep::Swap(old) => {
-                eprintln!(
-                    "[replacing] {}: deleted {} old file(s)",
-                    replacement.title,
-                    old.len()
-                );
+                if !old.is_empty() {
+                    eprintln!(
+                        "[replacing] {}: deleted {} old file(s)",
+                        replacement.title,
+                        old.len()
+                    );
+                }
                 replacement.swapped = Some(now);
                 self.progress.insert(key, Progress::Importing);
                 None
@@ -391,7 +393,7 @@ fn advance(
             }
         } else if matches!(step, ReplaceStep::Stuck(_)) {
             // Case B: mixed refusal (e.g. "not an upgrade" + unparsed file).
-            // Only delete old files if a safe, full-coverage 1-to-1 import plan exists first.
+            // Only import over the old files if the download safely covers them all.
             let old_here: Vec<i64> = replacement
                 .old_files
                 .iter()
@@ -401,48 +403,20 @@ fn advance(
             manual_import_tried = true;
             match client.plan_replacement_manual_import(dl_id, series, season, &old_here) {
                 Ok(Some(plan)) => {
-                    let mut deleted = Vec::with_capacity(old_here.len());
-                    let mut delete_err = None;
-                    for &id in &old_here {
-                        if let Err(e) = client.delete_file(replacement.target, id) {
+                    // Sonarr replaces each old file itself as it imports
+                    // the new one, so nothing is deleted here.
+                    match client.run_manual_import(&plan.files) {
+                        Ok(()) => {
                             eprintln!(
-                                "[replacing] {}: failed deleting old file {id}: {e:#}",
-                                replacement.title
+                                "[replacing] {}: triggered ManualImport for {} episode(s)",
+                                replacement.title, plan.mapped_episodes
                             );
-                            delete_err = Some((id, e));
-                            break;
+                            step = ReplaceStep::Swap(Vec::new());
                         }
-                        deleted.push(id);
-                    }
-                    if let Some((id, e)) = delete_err {
-                        if !deleted.is_empty() {
-                            step = ReplaceStep::Stuck(format!(
-                                "Deleted {} old file(s), but failed deleting file {id}: {e:#}",
-                                deleted.len()
-                            ));
-                        }
-                    } else {
-                        match client.run_manual_import(&plan.files) {
-                            Ok(()) => {
-                                eprintln!(
-                                    "[replacing] {}: deleted {} old file(s) and triggered ManualImport for {} episode(s)",
-                                    replacement.title,
-                                    old_here.len(),
-                                    plan.mapped_episodes
-                                );
-                                step = ReplaceStep::Swap(old_here);
-                            }
-                            Err(e) => {
-                                eprintln!(
-                                    "[replacing] {}: ManualImport failed after deleting old files: {e:#}",
-                                    replacement.title
-                                );
-                                let _ = client.import_finished();
-                                step = ReplaceStep::Stuck(format!(
-                                    "Deleted old files, but Sonarr ManualImport failed: {e:#}"
-                                ));
-                            }
-                        }
+                        Err(e) => eprintln!(
+                            "[replacing] {}: ManualImport failed: {e:#}",
+                            replacement.title
+                        ),
                     }
                 }
                 Ok(None) => {}
@@ -623,5 +597,39 @@ mod tests {
         assert!(tried);
         let seen = requests.lock().unwrap();
         assert!(!seen.iter().any(|r| r.starts_with("DELETE ")));
+    }
+
+    /// Sonarr takes the old files away itself, as each new one is imported.
+    #[test]
+    fn a_partly_unreadable_pack_replaces_the_season_without_deleting_it() {
+        use crate::arr::fake::{SEASON, Sonarr};
+        let messages = [
+            "Not an upgrade for existing episode file(s)",
+            "Invalid season or episode",
+        ];
+        let sonarr = Sonarr::with(3, |s| {
+            s.download("OLD", "Show S01 Old", 1..=3);
+            s.rejection = Some(messages[1].into());
+            s.followed.insert("DL1".into(), "/downloads/new".into());
+            for n in 1..=3 {
+                s.disk.insert(format!("/downloads/new/Шоу - {n:02}.mkv"), n);
+            }
+            s.queue.push(serde_json::json!({
+                "id": 1, "downloadId": "DL1", "seriesId": 417, "series": {"title": "Show"},
+                "episode": {"seasonNumber": 1, "episodeNumber": 1}, "title": "Шоу",
+                "trackedDownloadState": "importBlocked", "status": "completed",
+                "statusMessages": [{"messages": messages}], "size": 100, "sizeleft": 0,
+            }));
+        });
+        let client = sonarr.client();
+        let mut replacement = season_replacement();
+        replacement.target = SEASON;
+        replacement.old_files = client.files(SEASON).unwrap();
+        let (step, _, tried) = advance(&client, &replacement).unwrap();
+        assert!(tried && matches!(step, ReplaceStep::Swap(_)));
+        assert!(sonarr.imported() && !sonarr.deleted());
+        let now = client.files(SEASON).unwrap();
+        assert_eq!(now.len(), 3);
+        assert!(now.iter().all(|id| !replacement.old_files.contains(id)));
     }
 }

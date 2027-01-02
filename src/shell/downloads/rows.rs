@@ -16,6 +16,7 @@ use crate::arr::downloads::{
 };
 use crate::arr::{self, Download, DownloadState, Event, Kind, Recent, Subject};
 use crate::library;
+use crate::shell::page_motion::Motion;
 use crate::shell::{ACCENT, ERROR, MUTED, TEXT, widgets};
 
 /// The colour of "Added" on a history line.
@@ -26,6 +27,7 @@ pub(in crate::shell) type Open<V> = fn(&mut V, &Target, &mut Context<V>);
 
 /// What the apps are doing as of one draw, and the library's titles.
 pub(in crate::shell) struct Activity {
+    motion: Rc<Motion>,
     downloads: Entity<Downloads>,
     feeds: Rc<Feeds>,
     titles: Rc<TitleIndex>,
@@ -43,9 +45,14 @@ struct Listing<'a> {
 }
 
 impl Activity {
-    pub(in crate::shell) fn of(downloads: &Entity<Downloads>, cx: &App) -> Self {
+    pub(in crate::shell) fn of(
+        downloads: &Entity<Downloads>,
+        motion: &Rc<Motion>,
+        cx: &App,
+    ) -> Self {
         let model = downloads.read(cx);
         Self {
+            motion: motion.clone(),
             downloads: downloads.clone(),
             feeds: model.feeds(),
             titles: model.titles(cx),
@@ -255,7 +262,18 @@ impl Activity {
             .children(self.action_strip(id, download, cx));
         let row = Row {
             id: format!("download-{}-{}-{}", id.server, id.kind.name(), download.id),
-            target: self.titles.target(id.server, &download.subject),
+            target: self
+                .titles
+                .target(id.server, &download.subject)
+                .or_else(|| {
+                    downloads::tracked_target(
+                        id.server,
+                        id.kind,
+                        download.series_id,
+                        download.movie_id,
+                        &download.subject,
+                    )
+                }),
         };
         activity_row(row, body, cx, open)
     }
@@ -276,6 +294,12 @@ impl Activity {
         if action.is_none() && action_state.is_none() {
             return None;
         }
+        let state = match &action_state {
+            Some(ImportActionState::Running) => "running",
+            Some(ImportActionState::Triggered(_)) => "done",
+            Some(ImportActionState::Error(_)) => "failed",
+            None => "offered",
+        };
         let strip = match action_state {
             Some(ImportActionState::Running) => div()
                 .flex()
@@ -329,7 +353,10 @@ impl Activity {
                     )
             }
         };
-        Some(strip.into_any_element())
+        // Each state fades in over the last.
+        let (server, app) = (id.server, id.kind.name());
+        let strip_id = format!("resolve-{server}-{app}-{}-{state}", download.id);
+        Some(self.motion.arriving(strip_id, strip))
     }
 
     fn recent_row<V: 'static>(
@@ -370,7 +397,15 @@ impl Activity {
             );
         let row = Row {
             id: format!("recent-{}-{}-{}", id.server, id.kind.name(), recent.id),
-            target: self.titles.target(id.server, &recent.subject),
+            target: self.titles.target(id.server, &recent.subject).or_else(|| {
+                downloads::tracked_target(
+                    id.server,
+                    id.kind,
+                    recent.series_id,
+                    recent.movie_id,
+                    &recent.subject,
+                )
+            }),
         };
         activity_row(row, body, cx, open)
     }

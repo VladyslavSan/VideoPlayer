@@ -163,7 +163,7 @@ pub fn refused_as_no_better(download: &Download) -> bool {
         && (download.messages.iter()).all(|m| no_better(m) || some_not_imported(m))
 }
 
-fn release_key(name: &str) -> String {
+pub(super) fn release_key(name: &str) -> String {
     let trimmed = name.trim();
     let base = [".mkv", ".mp4", ".nzb", ".torrent"]
         .into_iter()

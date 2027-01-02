@@ -54,6 +54,28 @@ impl Library {
         self.catalog.client(server, &self.profile.device_id)
     }
 
+    /// A client for a signed-in Jellyfin server, exposed to other shell modules.
+    pub fn jellyfin_client(&self, server: i64) -> Option<Client> {
+        self.client(server)
+    }
+
+    /// Re-fetches one Jellyfin server's library (for example, after switching a
+    /// version in Sonarr or Radarr).
+    pub fn refresh_server(&mut self, server_id: i64, cx: &mut Context<Self>) {
+        let Some(server) = self.catalog.server(server_id).cloned() else {
+            return;
+        };
+        if server.token.is_empty() {
+            return;
+        }
+        if !self.fetching.loading.insert(server_id) {
+            self.fetching.refetch.insert(server_id);
+            return;
+        }
+        self.fetch_server(server, cx);
+        cx.notify();
+    }
+
     /// Keeps a server just signed in to, and fetches its library.
     ///
     /// # Errors

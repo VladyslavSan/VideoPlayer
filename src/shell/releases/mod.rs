@@ -6,7 +6,7 @@
 //! (`replacing`). `Releases` keeps the open lists; a page draws them from
 //! a `Drawing`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -14,8 +14,10 @@ use gpui::{Context, Entity, EventEmitter, SharedString};
 
 use super::preferences::Preferences;
 use super::replacing::Replacements;
-use crate::arr::{Client, GrabOutcome, Release, Replacement, Target};
-use crate::library::Db;
+use crate::arr::{
+    Client, DiskAvailability, DownloadedVersion, GrabOutcome, Release, Replacement, Target,
+};
+use crate::library::{Db, Library};
 use crate::motion::{self, APPEAR};
 
 mod drawing;
@@ -63,22 +65,50 @@ impl Source {
     }
 }
 
-/// A release was sent to the download client from a list.
+/// A release was sent to the download client from a list, or an existing
+/// version was switched/imported directly.
 pub(super) struct Sent {
     pub key: ListKey,
+    pub switched: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelMode {
+    Releases,
+    Versions,
 }
 
 #[derive(Clone)]
 enum ReleaseList {
+    Idle,
     Searching,
     Ready(Vec<Release>),
     Failed(SharedString),
+}
+
+/// One remembered version paired with its live disk availability check.
+#[derive(Clone)]
+struct VersionEntry {
+    version: DownloadedVersion,
+    availability: DiskAvailability,
+}
+
+/// Switching to a downloaded version: under way, or how it ended. Followed
+/// whether or not its panel is open.
+#[derive(Clone)]
+struct Switch {
+    version_key: String,
+    /// What to say of it, once it has ended.
+    ended: Option<Result<SharedString, SharedString>>,
+    /// The panel was open to say so.
+    told: bool,
 }
 
 /// An open release list.
 #[derive(Clone)]
 struct ReleasePanel {
     source: Source,
+    mode: PanelMode,
     list: ReleaseList,
     /// Only this indexer's releases are listed.
     indexer: Option<String>,
@@ -90,6 +120,10 @@ struct ReleasePanel {
     grabbing: Option<String>,
     grabbed: Vec<String>,
     error: Option<SharedString>,
+    /// Remembered downloaded versions for this season/movie.
+    versions: Vec<VersionEntry>,
+    /// Whether discovery from Sonarr/Radarr history is still running.
+    versions_loading: bool,
 }
 
 impl ReleasePanel {
@@ -134,6 +168,10 @@ impl Rearranged {
 #[derive(Clone, Default)]
 struct State {
     panels: HashMap<ListKey, ReleasePanel>,
+    /// Targets with at least one remembered version in `library.db`.
+    known_targets: HashSet<(i64, Target)>,
+    /// The last switch of each movie or season.
+    switches: HashMap<(i64, Target), Switch>,
     /// How the lists are arranged.
     choices: ReleaseChoices,
     /// The last time they were arranged anew, and how they were before.
@@ -146,6 +184,8 @@ pub(super) struct Releases {
     db: Rc<Db>,
     /// Where a release picked to replace what's downloaded goes.
     replacements: Entity<Replacements>,
+    /// Jellyfin library model, used to trigger a scan and reload after switching.
+    library: Entity<Library>,
     /// Shared with the page being drawn; copied only if changed meanwhile.
     state: Rc<State>,
     /// Counts lists opened and rearranged, to key their fades.
@@ -155,14 +195,20 @@ pub(super) struct Releases {
 impl EventEmitter<Sent> for Releases {}
 
 impl Releases {
-    pub(super) fn new(db: Rc<Db>, replacements: Entity<Replacements>) -> Self {
+    pub(super) fn new(
+        db: Rc<Db>,
+        replacements: Entity<Replacements>,
+        library: Entity<Library>,
+    ) -> Self {
         let state = State {
+            known_targets: db.downloaded_version_targets().unwrap_or_default(),
             choices: Preferences::of(&db).release_choices(),
             ..State::default()
         };
         Self {
             db,
             replacements,
+            library,
             state: Rc::new(state),
             changes: 0,
         }
@@ -177,32 +223,42 @@ impl Releases {
         &self.replacements
     }
 
+    /// True when `library.db` remembers at least one downloaded version for
+    /// `(server, target)`, even if Sonarr/Radarr currently has 0 active files.
+    pub(in crate::shell) fn has_versions(&self, server: i64, target: Target) -> bool {
+        self.state.known_targets.contains(&(server, target))
+    }
+
     /// A new number for something opened or changed, to key its fade.
     fn next_change(&mut self) -> u64 {
         self.changes += 1;
         self.changes
     }
 
-    /// Opens the list (searching the indexers), or closes it.
+    /// Opens the release search panel (searching the indexers), or closes it
+    /// if it's already open in release-search mode.
     pub(super) fn toggle(&mut self, key: ListKey, source: Source, cx: &mut Context<Self>) {
-        if let Some(panel) = self.state_mut().panels.get_mut(&key) {
-            if panel.closing.take().is_none() {
-                if motion::enabled() {
-                    panel.closing = Some(Instant::now());
-                    self.remove_once_faded(key, cx);
-                } else {
-                    self.state_mut().panels.remove(&key);
-                }
+        if let Some(panel) = self.state_mut().panels.get_mut(&key)
+            && panel.closing.is_none()
+            && panel.mode == PanelMode::Releases
+        {
+            if motion::enabled() {
+                panel.closing = Some(Instant::now());
+                self.remove_once_faded(key, cx);
+            } else {
+                self.state_mut().panels.remove(&key);
             }
             cx.notify();
             return;
         }
         let (client, target) = (source.client.clone(), source.target);
         let opened = self.next_change();
+        let cached_versions = self.cached_version_entries(source.server, source.target);
         self.state_mut().panels.insert(
             key.clone(),
             ReleasePanel {
                 source,
+                mode: PanelMode::Releases,
                 list: ReleaseList::Searching,
                 indexer: None,
                 opened,
@@ -210,6 +266,8 @@ impl Releases {
                 grabbing: None,
                 grabbed: Vec::new(),
                 error: None,
+                versions: cached_versions,
+                versions_loading: false,
             },
         );
         cx.notify();
@@ -238,6 +296,64 @@ impl Releases {
             .ok();
         })
         .detach();
+    }
+
+    /// Opens the Downloaded Versions panel (without searching indexers), or
+    /// closes it if it's already open in versions mode.
+    pub(super) fn toggle_versions(&mut self, key: ListKey, source: Source, cx: &mut Context<Self>) {
+        if let Some(panel) = self.state_mut().panels.get_mut(&key)
+            && panel.closing.is_none()
+            && panel.mode == PanelMode::Versions
+        {
+            if motion::enabled() {
+                panel.closing = Some(Instant::now());
+                self.remove_once_faded(key, cx);
+            } else {
+                self.state_mut().panels.remove(&key);
+            }
+            cx.notify();
+            return;
+        }
+        let version_source = source.clone();
+        let opened = self.next_change();
+        // How the last switch ended is said once.
+        self.state_mut().switches.retain(|of, switch| {
+            *of != (source.server, source.target) || switch.ended.is_none() || !switch.told
+        });
+        if let Some(switch) = (self.state_mut().switches).get_mut(&(source.server, source.target)) {
+            switch.told = true;
+        }
+        let cached_versions = self.cached_version_entries(source.server, source.target);
+        self.state_mut().panels.insert(
+            key.clone(),
+            ReleasePanel {
+                source,
+                mode: PanelMode::Versions,
+                list: ReleaseList::Idle,
+                indexer: None,
+                opened,
+                closing: None,
+                grabbing: None,
+                grabbed: Vec::new(),
+                error: None,
+                versions: cached_versions,
+                versions_loading: true,
+            },
+        );
+        self.refresh_versions(key, opened, version_source, cx);
+        cx.notify();
+    }
+
+    fn cached_version_entries(&self, server: i64, target: Target) -> Vec<VersionEntry> {
+        self.db
+            .downloaded_versions(server, target)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|version| VersionEntry {
+                availability: DiskAvailability::Checking,
+                version,
+            })
+            .collect()
     }
 
     /// Forgets a closed list once it has faded away, unless it was opened
@@ -346,6 +462,25 @@ impl Releases {
                 }
                 if let Some(old) = sent_old {
                     eprintln!("[releases] {}: sent a chosen release", source.title);
+                    let now = crate::library::now();
+                    let grabbed = DownloadedVersion::from_grabbed_release(
+                        source.server,
+                        source.target,
+                        &release,
+                        now,
+                    );
+                    if let Err(e) = this.db.upsert_downloaded_version(&grabbed) {
+                        eprintln!("[releases] saving grabbed version: {e:#}");
+                    } else {
+                        this.state_mut()
+                            .known_targets
+                            .insert((source.server, source.target));
+                        if let Some(panel) = this.state_mut().panels.get_mut(&key)
+                            && panel.opened == opened
+                        {
+                            this.reload_panel_versions(&key, source.server, source.target);
+                        }
+                    }
                     if !old.is_empty() {
                         let replacement = Replacement {
                             server: source.server,
@@ -353,7 +488,7 @@ impl Releases {
                             title: source.title.clone(),
                             release: release.title.clone(),
                             old_files: old,
-                            sent: crate::library::now(),
+                            sent: now,
                             seen: false,
                             swapped: None,
                             prior_downloads: prior,
@@ -363,13 +498,256 @@ impl Releases {
                         this.replacements
                             .update(cx, |replacements, cx| replacements.start(replacement, cx));
                     }
-                    cx.emit(Sent { key });
+                    cx.emit(Sent {
+                        key,
+                        switched: false,
+                    });
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Discovers versions from Sonarr/Radarr history + queue, merges them into
+    /// `library.db`, and checks disk availability for non-current versions.
+    fn refresh_versions(
+        &mut self,
+        key: ListKey,
+        opened: u64,
+        source: Source,
+        cx: &mut Context<Self>,
+    ) {
+        let (client, server, target) = (source.client.clone(), source.server, source.target);
+        cx.spawn(async move |this, cx| {
+            let discovered = cx
+                .background_executor()
+                .spawn(async move { client.discover_versions(server, target) })
+                .await;
+            let to_check: Vec<DownloadedVersion> = this
+                .update(cx, |this, cx| {
+                    match discovered {
+                        Ok(list) => {
+                            let saved = this.db.sync_downloaded_versions(server, target, &list);
+                            if let Err(e) = saved {
+                                eprintln!("[versions] saving versions: {e:#}");
+                            } else if !list.is_empty() {
+                                this.state_mut().known_targets.insert((server, target));
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[versions] {}: {e:#}", source.title);
+                        }
+                    }
+                    if this
+                        .state
+                        .panels
+                        .get(&key)
+                        .is_none_or(|p| p.opened != opened)
+                    {
+                        return Vec::new();
+                    }
+                    this.reload_panel_versions(&key, server, target);
+                    if let Some(panel) = this.state_mut().panels.get_mut(&key)
+                        && panel.opened == opened
+                    {
+                        panel.versions_loading = false;
+                    }
+                    cx.notify();
+                    this.state
+                        .panels
+                        .get(&key)
+                        .map(|p| p.versions.iter().map(|e| e.version.clone()).collect())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+
+            for version in to_check {
+                let client = source.client.clone();
+                let vkey = version.version_key.clone();
+                let check = cx
+                    .background_executor()
+                    .spawn(async move { client.check_version_on_disk(target, &version) })
+                    .await;
+                let availability = match check {
+                    Ok(true) => DiskAvailability::OnDisk,
+                    Ok(false) => DiskAvailability::Missing,
+                    Err(e) => {
+                        eprintln!("[versions] disk check ({}): {e:#}", source.title);
+                        DiskAvailability::Unknown
+                    }
+                };
+                let alive = this.update(cx, |this, cx| {
+                    let Some(panel) = this.state_mut().panels.get_mut(&key) else {
+                        return;
+                    };
+                    if panel.opened != opened {
+                        return;
+                    }
+                    if let Some(entry) = panel
+                        .versions
+                        .iter_mut()
+                        .find(|e| e.version.version_key == vkey)
+                    {
+                        entry.availability = availability;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reload_panel_versions(&mut self, key: &ListKey, server: i64, target: Target) {
+        let saved = self
+            .db
+            .downloaded_versions(server, target)
+            .unwrap_or_default();
+        let Some(panel) = self.state_mut().panels.get_mut(key) else {
+            return;
+        };
+        let old_avail: HashMap<String, DiskAvailability> = panel
+            .versions
+            .iter()
+            .map(|e| (e.version.version_key.clone(), e.availability))
+            .collect();
+        panel.versions = saved
+            .into_iter()
+            .map(|version| {
+                let availability = old_avail
+                    .get(&version.version_key)
+                    .copied()
+                    .unwrap_or(DiskAvailability::Checking);
+                VersionEntry {
+                    version,
+                    availability,
+                }
+            })
+            .collect();
+    }
+
+    /// Puts an already-downloaded version in the library. One at a time for
+    /// each movie or season; it's followed to its end even if the panel is
+    /// closed meanwhile.
+    pub(super) fn switch_version(
+        &mut self,
+        key: ListKey,
+        version_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.state.panels.get(&key) else {
+            return;
+        };
+        let source = panel.source.clone();
+        let (client, server, target) = (source.client.clone(), source.server, source.target);
+        let under_way = self.state.switches.get(&(server, target));
+        if under_way.is_some_and(|switch| switch.ended.is_none()) {
+            return;
+        }
+        let Some(version) = panel
+            .versions
+            .iter()
+            .find(|e| e.version.version_key == version_key)
+            .map(|e| e.version.clone())
+        else {
+            return;
+        };
+        let switch = Switch {
+            version_key,
+            ended: None,
+            told: false,
+        };
+        self.state_mut().switches.insert((server, target), switch);
+        cx.notify();
+
+        let jellyfin = self.library.read(cx).jellyfin_client(server);
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = client.switch_to_version(target, &version);
+                    // Even one that failed may have replaced some files.
+                    if let Some(jellyfin) = jellyfin
+                        && let Err(e) = jellyfin.refresh_library()
+                    {
+                        eprintln!("[versions] jellyfin library refresh: {e:#}");
+                    }
+                    result
+                })
+                .await;
+            match &result {
+                Ok(said) => eprintln!("[versions] {}: {said}", source.title),
+                Err(e) => eprintln!("[versions] {}: couldn't switch: {e:#}", source.title),
+            }
+            this.update(cx, |this, cx| {
+                let open = (this.state.panels.get(&key))
+                    .filter(|p| p.mode == PanelMode::Versions && p.closing.is_none())
+                    .map(|p| p.opened);
+                if let Some(switch) = this.state_mut().switches.get_mut(&(server, target)) {
+                    switch.ended =
+                        Some(result.map(Into::into).map_err(|e| format!("{e:#}").into()));
+                    switch.told = open.is_some();
+                }
+                if let Some(opened) = open {
+                    this.refresh_versions(key.clone(), opened, source, cx);
+                }
+                cx.emit(Sent {
+                    key,
+                    switched: true,
+                });
+                cx.notify();
+            })
+            .ok();
+            // Jellyfin finds the new files in its own time.
+            for wait in [2, 4] {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(wait))
+                    .await;
+                this.update(cx, |this, cx| {
+                    (this.library).update(cx, |library, cx| library.refresh_server(server, cx));
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Takes a version off the list.
+    pub(super) fn forget_version(
+        &mut self,
+        key: ListKey,
+        version_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.state.panels.get(&key) else {
+            return;
+        };
+        let (server, target) = (panel.source.server, panel.source.target);
+        if let Err(e) =
+            self.db
+                .forget_downloaded_version(server, target, &version_key, crate::library::now())
+        {
+            eprintln!("[versions] deleting version: {e:#}");
+            return;
+        }
+        if let Some(panel) = self.state_mut().panels.get_mut(&key) {
+            panel
+                .versions
+                .retain(|e| e.version.version_key != version_key);
+        }
+        if self
+            .db
+            .downloaded_versions(server, target)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            self.state_mut().known_targets.remove(&(server, target));
+        }
+        cx.notify();
     }
 
     /// Changes how the lists are arranged, so they fade from how they were
